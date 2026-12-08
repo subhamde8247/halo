@@ -572,6 +572,7 @@ def test_the_wired_length_bound_spans_the_training_config_and_the_script_args(cl
         moe_balancing="none",
         enable_efficiency_metrics=True,
         enable_moe_metrics=False,
+        adapter_norm_steps=0,
         enable_torch_profiler=False,
         num_full_model_params=None,
         report_mfu_diagnostics=False,

@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import TrainerCallback
 
+from halo.callbacks.adapter_norms import AdapterNormCallback
 from halo.callbacks.factory import build_run_callbacks
 from tests.common.parallelism import make_parallelism_config
 
@@ -28,6 +29,7 @@ def _every_callback_args() -> SimpleNamespace:
     return SimpleNamespace(
         enable_efficiency_metrics=True,
         enable_moe_metrics=True,
+        adapter_norm_steps=0,
         enable_torch_profiler=True,
         router_balancing_rate=1e-3,
         num_full_model_params=None,
@@ -76,6 +78,31 @@ def test_an_unresolved_mode_is_refused():
     """``auto`` reaching the factory means the collective configure step was skipped."""
     with pytest.raises(ValueError, match="configure_moe_balancing"):
         _roster("auto")
+
+
+class _Attention(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q_proj = torch.nn.Linear(4, 4)
+
+
+def _adapter_norm_wired(model: torch.nn.Module, steps: int, **parallelism) -> bool:
+    args = SimpleNamespace(
+        enable_efficiency_metrics=False,
+        enable_moe_metrics=False,
+        enable_torch_profiler=False,
+        adapter_norm_steps=steps,
+    )
+    config = make_parallelism_config(world_size=parallelism.pop("world_size", 1), gpus_per_node=8, **parallelism)
+    callbacks = build_run_callbacks(args, SimpleNamespace(logging_steps=1), model, config, balancing_mode="none")
+    return any(isinstance(cb, AdapterNormCallback) for cb in callbacks)
+
+
+def test_adapter_norms_are_wired_with_steps_set_and_no_ep():
+    # The bare model too: the trainer adds PEFT's adapters after the roster is built.
+    assert _adapter_norm_wired(_Attention(), 1)
+    assert not _adapter_norm_wired(_Attention(), 0)
+    assert not _adapter_norm_wired(_Attention(), 1, world_size=2, ep_size=2)
 
 
 if __name__ == "__main__":

@@ -339,10 +339,11 @@ class EnvironmentActor:
         messages: list[dict[str, str]],
         config: RolloutConfig,
         effort: EpisodeEffort,
+        uses_tools: bool = True,
     ) -> TurnGeneration:
         """A genuine client 4xx or a shutdown error is terminal; any other transport or engine fault retries."""
         return await generate_turn(
-            partial(self._generate, client, server_url, messages, config, effort.level),
+            partial(self._generate, client, server_url, messages, config, effort.level, uses_tools),
             config,
             retry_on=(TimeoutError, aiohttp.ClientError, RuntimeError),
             giveup=_should_giveup,
@@ -357,11 +358,12 @@ class EnvironmentActor:
         messages: list[dict[str, str]],
         config: RolloutConfig,
         reasoning_effort: str | None = None,
+        uses_tools: bool = True,
     ) -> TurnGeneration:
         """One chat-completions request, and a ``/detokenize`` for a call cut at the cap, each under
         ``config.request_timeout`` of engine-serving time. Raw aiohttp, since the server URL is chosen per call."""
         url = _http_url(server_url.rstrip("/"))
-        payload = self._build_payload(messages, config, reasoning_effort)
+        payload = self._build_payload(messages, config, reasoning_effort, uses_tools)
 
         async def _exchange() -> dict:
             async with client.post(f"{url}/v1/chat/completions", json=payload) as resp:
@@ -390,8 +392,9 @@ class EnvironmentActor:
         messages: list[dict],
         config: RolloutConfig,
         reasoning_effort: str | None = None,
+        uses_tools: bool = True,
     ) -> dict[str, Any]:
-        return build_payload(messages, config, reasoning_effort, self._tools_schema)
+        return build_payload(messages, config, reasoning_effort, self._tools_schema if uses_tools else None)
 
     async def shutdown(self):
         """Idempotent; called by RolloutManager.shutdown."""

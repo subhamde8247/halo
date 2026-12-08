@@ -152,6 +152,7 @@ def _script_args(mode: str) -> SimpleNamespace:
         moe_balancing=mode,
         enable_efficiency_metrics=True,
         enable_moe_metrics=True,
+        adapter_norm_steps=0,
         enable_torch_profiler=False,
         router_balancing_rate=1e-3,
         num_full_model_params=None,

@@ -135,8 +135,8 @@ async def _drive_actor(env_cls, context, config, generations=None, env_kwargs=No
     actor.__init__(actor_id=0, env_type=(env_cls, env_kwargs or {}), env_config={})
     seen = []
 
-    async def fake_generate(client, url, messages, cfg, reasoning_effort=None):
-        payload = actor._build_payload(messages, cfg, reasoning_effort)
+    async def fake_generate(client, url, messages, cfg, reasoning_effort=None, uses_tools=True):
+        payload = actor._build_payload(messages, cfg, reasoning_effort, uses_tools)
         seen.append((cfg, reasoning_effort, payload))
         return generations[len(seen) - 1] if generations else _actor_text_turn()
 

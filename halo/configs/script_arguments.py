@@ -306,6 +306,16 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "See agent-docs/training-methods/callbacks.md#moemetricscallback."
         },
     )
+    adapter_norm_steps: int = field(
+        default=0,
+        metadata={
+            "help": "Every this many optimizer steps, AdapterNormCallback logs adapter/* Frobenius norms of the LoRA "
+            "matrices (B and A, overall and by attention or expert module) and ||B·A|| of the first and last attention "
+            "modules, which show how far the adapter moved from its zero-initialised B. 0 turns it off; a no-op "
+            "without LoRA, and not wired under expert or pipeline parallelism. "
+            "See agent-docs/training-methods/callbacks.md#adapternormcallback."
+        },
+    )
     num_full_model_params: float | None = field(
         default=None,
         metadata={

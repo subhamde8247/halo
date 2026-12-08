@@ -282,15 +282,16 @@ async def play_episode(
     prompt: str | list[dict[str, Any]],
     context: dict[str, Any] | None,
     effort: EpisodeEffort,
-    request_turn: Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]],
+    request_turn: Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort, bool], Awaitable[TurnGeneration]],
     rollout: RolloutConfig,
     *,
     log_prefix: str,
     keep_lost: Callable[[Exception], bool],
 ) -> _PlayedEpisode:
     """The loop every driver shares: reset, request and step each turn under ``effort``'s caps, close it truncated
-    where still open, stamp the effort, and release it on every path. A lost turn raises, unless ``keep_lost`` takes the
-    failure: then the episode closes on what it earned, stamped :data:`EPISODE_ERROR_KEY`, the failure returned."""
+    where still open, stamp the effort, and release it on every path. Each request takes the level and the tools flag
+    the environment resolves for that turn. A lost turn raises, unless ``keep_lost`` takes the failure: then the episode
+    closes on what it earned, stamped :data:`EPISODE_ERROR_KEY`, the failure returned."""
     episode = EpisodeDispatcher(env)
     episode_ids, steps = await episode.reset([prompt], [context])
     eid, step = episode_ids[0], steps[0]
@@ -298,13 +299,20 @@ async def play_episode(
     generated = 0
     lost: Exception | None = None
     try:
-        for _ in range(env.max_turns):
+        for _ in range(env.turn_limit):
             # Both caps narrowed to what the output budget has left; none once it holds no turn.
             caps = effort.turn_caps(generated)
             if step.done or caps is None:
                 break
+            level = env.resolve_turn_reasoning_effort(step.trajectory, effort.level)
+            turn_effort = effort if level == effort.level else replace(effort, level=level)
             try:
-                gen = await request_turn(step.observation, replace(rollout, **caps), effort)
+                gen = await request_turn(
+                    step.observation,
+                    replace(rollout, **caps),
+                    turn_effort,
+                    env.uses_tools_next_turn(step.trajectory),
+                )
             except Exception as exc:
                 if not keep_lost(exc):
                     raise

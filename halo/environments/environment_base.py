@@ -179,6 +179,20 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         """Passed to the rollout engine as ``tools=``; overridden by the tool-use envs."""
         return None
 
+    @property
+    def turn_limit(self) -> int:
+        """The most assistant turns one episode may take: ``max_turns``, plus any turns an environment grants past it."""
+        return self.max_turns
+
+    def uses_tools_next_turn(self, trajectory: Trajectory) -> bool:
+        """Whether the request for the turn after ``trajectory``'s last one carries the tool schema."""
+        return True
+
+    def resolve_turn_reasoning_effort(self, trajectory: Trajectory, level: str | None) -> str | None:
+        """The reasoning level the request for the turn after ``trajectory``'s last one states; ``level`` is the
+        episode's."""
+        return level
+
     @final
     async def discover_tools_schema(self) -> list[dict[str, Any]]:
         """On an unused environment, return a nonempty snapshot of its dynamic tools and release discovery resources."""
@@ -329,9 +343,9 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         info: dict[str, Any],
         context: dict[str, Any] | None,
     ) -> EnvStep:
-        """End the episode on a booked sandbox fault (uncompleted) or past ``max_turns`` (truncated)."""
+        """End the episode on a booked sandbox fault (uncompleted) or past :attr:`turn_limit` (truncated)."""
         done = done or SANDBOX_FAULT_KEY in trajectory.info
-        if trajectory.num_turns >= self.max_turns and not done:
+        if trajectory.num_turns >= self.turn_limit and not done:
             truncated = True
             done = True
 

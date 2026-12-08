@@ -6,6 +6,7 @@ import logging
 
 from transformers import TrainerCallback
 
+from halo.callbacks.adapter_norms import AdapterNormCallback
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
@@ -88,6 +89,18 @@ def build_run_callbacks(
                 log_every_n_steps=_metric_log_period(training_config),
             )
         )
+
+    # Not gated on the model's adapters: the trainer wraps PEFT's after this roster is built.
+    if args.adapter_norm_steps > 0:
+        # Plain adapter tensors are read as replicated on every rank, which EP shards and PP stages are not.
+        if parallelism_config.ep_size > 1 or parallelism_config.pp_size > 1:
+            logger.info(
+                f"AdapterNormCallback not wired under ep_size={parallelism_config.ep_size}, "
+                f"pp_size={parallelism_config.pp_size}: its norms assume every plain adapter tensor is whole on each "
+                "rank."
+            )
+        else:
+            callbacks.append(AdapterNormCallback(every_n_steps=args.adapter_norm_steps))
 
     if args.enable_torch_profiler:
         callbacks.append(

@@ -48,7 +48,7 @@ class TurnRecoveryMixin:
     def _recover_unproductive_turn(
         self, trajectory: Trajectory, kind: str, counter_key: str, nudge_attr: str, *, last_turn: bool
     ) -> StepOutcome:
-        """Retried within ``max_turns`` and ``max_length_cutoff_recoveries``; past them, or on the ``last_turn``, the
+        """Retried within ``turn_limit`` and ``max_length_cutoff_recoveries``; past them, or on the ``last_turn``, the
         episode ends truncated."""
         thinking = trajectory.last_assistant_message().thinking
         nudge = self._unproductive_turn_nudge(nudge_attr, reasoned=bool(thinking and thinking.strip()))
@@ -60,7 +60,7 @@ class TurnRecoveryMixin:
         trajectory.info[counter_key] = trajectory.info.get(counter_key, 0) + 1
         cap = self.max_length_cutoff_recoveries
         past_cap = cap is not None and self._unproductive_turns(trajectory) > cap
-        ended = past_cap or last_turn or trajectory.num_turns >= self.max_turns
+        ended = past_cap or last_turn or trajectory.num_turns >= self.turn_limit
         if not ended:
             trajectory.add_message(Message.user(nudge))
         info = {kind: True, "unrecovered_turn": True} if ended else {kind: True}

@@ -13,6 +13,7 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 | `EfficiencyCallback` | tokens/s/GPU, step time, memory | `enable_efficiency_metrics: true` |
 | `MoEMetricsCallback` | `moe/*` per-expert load | `enable_moe_metrics: true` (default) |
 | `BalancingBiasCallback` | DeepSeek-V3 bias update, plus `moe/*` | a `bias_update` mode |
+| `AdapterNormCallback` | `adapter/*` LoRA matrix norms: how far the adapter moved from zero | `adapter_norm_steps: N` (N > 0) |
 | `TorchProfilerCallback` | Per-rank traces, memory timeline | `enable_torch_profiler: true` ([Debugging](../reference/debugging.md)) |
 | `PhaseTimerCallback` | The `reduce` and `optimizer` phases and the step boundary of the on-policy GRPO [phase times](async-grpo/monitoring.md#phase-times) | `log_phase_times: true`, registered by the trainer |
 | `GradientCheckpointingPlanCallback` | Relaxes gradient checkpointing to what the memory budget needs | `gradient_checkpointing_plan: auto` |
@@ -122,6 +123,20 @@ The contract is checked on the enabled tree, not the class declaration: a rename
 > The side-buffer families add the bias to **softmax probabilities** of scale `1/num_experts`: the 1e-3 default is one sign step of ~50% of uniform at 512 experts, and the callback warns past 25%. GPT-OSS's adopted `router.bias` is in **logit space**, where 1e-3 is sub-ULP in bf16 — raise it toward 1e-2 and watch `moe/load_cv`.
 
 `bias_update` requires the EP layers (`ep_group_size > 1 or use_grouped_gemm`), so `expert_parallel_size=1` still qualifies with grouped GEMM on. Without those EP layers, and on a dense model, an explicit `bias_update` raises rather than balancing nothing, except on routers with a native buffer (Zaya). `bias_update_transient` is refused under pipeline parallelism.
+
+### AdapterNormCallback
+
+LoRA initialises B at zero, so the adapter's distance from the base model shows in `||B||`. With `adapter_norm_steps: N`, every N optimizer steps (`on_step_end`, every rank) the callback logs into the next `on_log`:
+
+| Key | Meaning |
+|---|---|
+| `adapter/lora_B_norm`, `adapter/lora_A_norm` | Frobenius norm over every B (A) matrix together |
+| `adapter/lora_B_norm_sum`, `adapter/lora_B_norm_mean` | Sum and mean of the per-module norms; `adapter/lora_B_modules` counts them |
+| `adapter/lora_B_norm/{attention,expert,other}`, `adapter/lora_B_norm_mean/{kind}` | The same split by module kind, read off the parameter name (`experts` or `attn` in it) |
+| `adapter/lora_BA_norm/<module>` | `‖B·A‖` (unscaled by `alpha/r`) of the first and last attention modules, from the `r × r` Grams |
+| `adapter/norm_time_s` | What the measurement cost the step |
+
+One all-reduce carries every matrix's sum of squares, each divided by the ranks that hold it (a DTensor's replicate dims, a plain tensor's whole world), and the two products gather their four matrices whole. Plain expert tensors under EP and per-stage layers under PP break that count, so the factory does not wire it there.
 
 ### GradientCheckpointingPlanCallback
 

@@ -332,6 +332,7 @@ def _perf_args(moe_balancing: str):
         moe_balancing=moe_balancing,
         enable_efficiency_metrics=False,
         enable_moe_metrics=True,
+        adapter_norm_steps=0,
         enable_torch_profiler=False,
         router_balancing_rate=1e-3,
         num_full_model_params=None,

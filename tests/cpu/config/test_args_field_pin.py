@@ -35,6 +35,7 @@ _EXPECTED = {
         "text_field": "None",
     },
     "CommonScriptArguments": {
+        "adapter_norm_steps": "0",
         "added_special_tokens": "None",
         "allow_optimizer_warm_restart": "False",
         "bos_token": "None",

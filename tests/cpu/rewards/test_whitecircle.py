@@ -35,8 +35,10 @@ from scripts.before_training.create_whitecircle_policies import (
 from scripts.before_training.create_whitecircle_policies import (
     main as create_policies_main,
 )
+from tests.common.repo import REPO_ROOT
 
 KEY = "wc-test-secret-key"
+GTM_RESEARCH_POLICIES = "examples/grpo/environmental/gtm-research/whitecircle/policies.json"
 TERM = WhiteCircleTerm(name="policy", environment_id="env_test")
 _TIMESTAMP = "2026-06-01T12:00:00Z"
 
@@ -1073,6 +1075,20 @@ def test_a_checklist_set_expands_into_items_named_under_it():
     ]
     policies = [{"name": "SQL injection", "flagged_content": ["S"]}]
     assert policy_specs(policies) is policies
+
+
+def test_gtm_research_policy_file_creates_one_set_through_the_policy_tool():
+    sets = json.loads((REPO_ROOT / GTM_RESEARCH_POLICIES).read_text(encoding="utf-8"))
+    names = [spec["name"] for spec in policy_specs(sets["gtm_evidence"])]
+    assert list(sets) == ["gtm_evidence"] and len(names) == 5
+    with _PolicyApi({}, []) as api:
+        plan = sync(api.client, "env_a", sets, dry_run=True)
+        assert isinstance(plan, SyncPlan) and plan.created == tuple(names) and plan.condition_action == "create"
+        assert api.writes == []
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert [api.policies[policy_id]["name"] for policy_id in ids["gtm_evidence"]] == names
+    [condition] = api.conditions
+    assert condition["policy_ids"] == ids["gtm_evidence"] and condition["environment_ids"] == ["env_a"]
 
 
 class _PolicyApi:

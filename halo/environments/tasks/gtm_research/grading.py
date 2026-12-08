@@ -3,11 +3,12 @@ the row's gold in ``[0, 1]``, or ``[-1, 1]`` under a signed rule (:func:`grade`)
 one :data:`GRADING_RULES` entry, keyed by the task family or a row's own ``grading_rule``. Standard library only."""
 
 import difflib
+import functools
 import json
 import math
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -766,6 +767,7 @@ HIRING_RANK_ORDER_WEIGHT = 0.7
 # 0.8, so under "near" a pair earns order credit only when both companies' counts are near gold.
 HIRING_ORDER_GATES = ("off", "near")
 # Count credit of at least 0.5: within sqrt(2), about 1.41x, of gold or of the nearer end of the accepted range.
+# grade's hiring_near_credit overrides it per run.
 HIRING_RANK_NEAR_CREDIT = 0.5
 FUNDING_SCREEN_MAX_LISTED = 30
 FUNDING_SCREEN_TOLERANCE = 0.15
@@ -1868,7 +1870,8 @@ def _texts_without_urls(value: Any) -> list[str]:
 
 
 _BOARD_URL = re.compile(r'"board":\s*\{[^{}]*?"url":\s*"([^"]+)"')
-_BOARD_FIGURE = re.compile(r'"(matched_any|matched_title|matched|total_jobs|count)":\s*(\d+)')
+# matched_function is the opt-in function filter's count (job_board_view), a figure shown for the company like the rest.
+_BOARD_FIGURE = re.compile(r'"(matched_any|matched_title|matched_function|matched|total_jobs|count)":\s*(\d+)')
 _BOARD_JOB = re.compile(r'\{\s*"title":(.*?)"url":\s*"([^"]+)"', re.DOTALL)
 _JOB_PUBLISHED = re.compile(r'"published":\s*"(\d{4}-\d{2}-\d{2})')
 
@@ -2083,13 +2086,14 @@ def _near_gated_score(
     agrees: list[bool],
     credits: list[float],
     predicted: list[float | None],
+    near_credit: float = HIRING_RANK_NEAR_CREDIT,
 ) -> tuple[float, dict[str, Any]]:
     """hiring_order_gate "near": a graded pair counts only when the reply orders it right and both companies' count
-    credits reach HIRING_RANK_NEAR_CREDIT. score = weight x share of such pairs + (1 - weight) x mean count credit,
+    credits reach ``near_credit``. score = weight x share of such pairs + (1 - weight) x mean count credit,
     with no chance rescale, since shuffling a reply's own counts across its companies passes the gate on few pairs.
     A reply giving every company the same count scores 0; no graded pair scores the mean count credit."""
     gated = [
-        a and credits[hi] >= HIRING_RANK_NEAR_CREDIT and credits[lo] >= HIRING_RANK_NEAR_CREDIT
+        a and credits[hi] >= near_credit and credits[lo] >= near_credit
         for (hi, lo), a in zip(pairs, agrees, strict=True)
     ]
     order = sum(gated) / len(pairs) if pairs else None
@@ -2120,10 +2124,11 @@ def _tied_or_gated(
     credits: list[float],
     predicted: list[float | None],
     count_rows: list[dict[str, Any]],
+    near_credit: float = HIRING_RANK_NEAR_CREDIT,
 ) -> GradeResult:
     """The tied rules' score and breakdown under ``gate``; ``count_rows`` are the per-company rows, without credit."""
     if gate == "near":
-        score, order_info = _near_gated_score(pairs, agrees, credits, predicted)
+        score, order_info = _near_gated_score(pairs, agrees, credits, predicted, near_credit)
         rows = [{**row, "credit": credits[i]} for i, row in enumerate(count_rows)]
         return GradeResult(score, {"order": order_info, "counts": rows})
     score, order, w = _tied_count_score(len(credits), pairs, agrees, credits)
@@ -2176,18 +2181,22 @@ def _hiring_rank_parts(pred: dict[str, Any], gold: dict[str, Any], ranged: bool)
     return pairs, agrees, credits, predicted, rows
 
 
-def _grade_hiring_rank_tied(pred: dict[str, Any], gold: dict[str, Any], gate: str = "off") -> GradeResult:
+def _grade_hiring_rank_tied(
+    pred: dict[str, Any], gold: dict[str, Any], gate: str = "off", near_credit: float = HIRING_RANK_NEAR_CREDIT
+) -> GradeResult:
     """hiring_rank with each company's count credit tied to how well the reply orders it (:func:`_tied_count_score`),
     so one count for every company scores 0. ``gate`` "near" scores it by :func:`_near_gated_score` instead."""
     parts = _hiring_rank_parts(pred, gold, ranged=False)
-    return parts if isinstance(parts, GradeResult) else _tied_or_gated(gate, *parts)
+    return parts if isinstance(parts, GradeResult) else _tied_or_gated(gate, *parts, near_credit=near_credit)
 
 
-def _grade_hiring_rank_range_tied(pred: dict[str, Any], gold: dict[str, Any], gate: str = "off") -> GradeResult:
+def _grade_hiring_rank_range_tied(
+    pred: dict[str, Any], gold: dict[str, Any], gate: str = "off", near_credit: float = HIRING_RANK_NEAR_CREDIT
+) -> GradeResult:
     """hiring_rank_range with count credit tied to order credit, as in :func:`_grade_hiring_rank_tied`, or scored by
     :func:`_near_gated_score` under ``gate`` "near"."""
     parts = _hiring_rank_parts(pred, gold, ranged=True)
-    return parts if isinstance(parts, GradeResult) else _tied_or_gated(gate, *parts)
+    return parts if isinstance(parts, GradeResult) else _tied_or_gated(gate, *parts, near_credit=near_credit)
 
 
 def _screen_entries(pred: dict[str, Any], key: str, limit: int) -> list[tuple[str, Any]]:
@@ -2302,6 +2311,19 @@ def _grade_mna_screen(pred: dict[str, Any], gold: dict[str, Any]) -> GradeResult
 EVIDENCE_CREDIT_MODES = ("off", "on")
 EVIDENCE_UNSUPPORTED_CREDIT = 0.25
 EVIDENCE_SUPPORTED_EXTRA_WEIGHT = 0.25
+# The rules grade's neutral_backed_extras may name: their gold comes from tables that call it a lower bound, so an
+# extra a shown text backs is often a true item gold lacks.
+NEUTRAL_EXTRA_RULES = ("funding_screen", "mna_screen")
+# How grade's neutral_backed_extras picks the backed extras that cost nothing in precision: "named" takes every extra
+# the usual check backs; "dated" only one whose backing text also writes a year the prompt names (and, for an M&A
+# target, names the acquirer other than as "<word> & Co" when the prompt's acquirer is not one); "prompt_filters" only
+# one whose backing text, within PROMPT_FILTER_WINDOW characters of a mention of the item, also meets each filter the
+# prompt states that text can show (see _PromptFilters), with the acquirer rule of "dated" for M&A. The rest keep
+# EVIDENCE_SUPPORTED_EXTRA_WEIGHT.
+NEUTRAL_EXTRA_BACKINGS = ("named", "dated", "prompt_filters")
+# Characters either side of an item's mention that neutral_extra_backing "prompt_filters" reads for the date, place and
+# stage: about one search snippet, so a page listing many rounds or deals does not lend one item another's date.
+PROMPT_FILTER_WINDOW = 300
 # Weight of the share of listed items a shown text backs, beside recall x precision.
 EVIDENCE_SHARE_WEIGHT = 0.2
 HIRING_BACKED_CREDIT = 0.3
@@ -2310,6 +2332,10 @@ HIRING_FIGURE_TOLERANCE = 0.1
 # A funding page backs a stated amount within this factor of it either way, which covers a round reported in another
 # currency and converted to dollars.
 FUNDING_BACKING_RATIO = 1.6
+_YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+# "Merck & Co" is a different company from "Merck Group": under neutral_extra_backing "dated" an acquirer's bare first
+# word followed by this does not name the acquirer, unless the prompt's acquirer is itself written so.
+_AND_CO = re.compile(r"\s*(?:&|and)\s*co(?:mpany)?(?![a-z0-9])")
 # list_qualification_v2_chance's credit for a right label no shown text backs, between "unknown" (0.5) and backed (1).
 LQ_UNSUPPORTED_CREDIT = 0.75
 # A documentation page shows what a product can do, not that a company uses it: one counts only on the company's own
@@ -2424,6 +2450,170 @@ def text_amounts(text: str) -> list[float]:
     return out
 
 
+_MONTHS = (
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+)
+_MONTH_NUMBER = {**{m: i for i, m in enumerate(_MONTHS, 1)}, **{m[:3]: i for i, m in enumerate(_MONTHS, 1)}, "sept": 9}
+_MONTH_WORD = "|".join(sorted(_MONTH_NUMBER, key=len, reverse=True))
+# A month a text writes with its year: "October 14, 2026", "14 Oct 2026", "Oct. 2026", "2026-10-14".
+_TEXT_MONTH = re.compile(
+    rf"(?<![a-z])({_MONTH_WORD})\.?\s+(?:\d{{1,2}}(?:st|nd|rd|th)?,?\s+)?((?:19|20)\d{{2}})(?!\d)"
+    r"|(?<!\d)((?:19|20)\d{2})-(\d{2})(?:-\d{2})?(?!\d)"
+)
+# The date window of a funding or M&A prompt: "in October 2026", "between 1 June and 31 July 2025", "between
+# 1 December 2025 and 31 January 2026", or the builder's ISO "between 2026-01-01 and 2026-12-03".
+_PROMPT_IN_MONTH = re.compile(rf"\bin ({_MONTH_WORD}) ((?:19|20)\d{{2}})\b")
+_PROMPT_BETWEEN = re.compile(
+    rf"\bbetween (?:\d{{1,2}} )?({_MONTH_WORD})(?: ((?:19|20)\d{{2}}))? and (?:\d{{1,2}} )?({_MONTH_WORD}) "
+    r"((?:19|20)\d{2})\b"
+)
+_PROMPT_BETWEEN_ISO = re.compile(r"\bbetween ((?:19|20)\d{2})-(\d{2})-\d{2} and ((?:19|20)\d{2})-(\d{2})-\d{2}\b")
+_PROMPT_HQ = re.compile(
+    r"\bheadquartered in (?:the )?([a-z][a-z .]*?)(?= that\b| which\b| who\b| announced\b|[,.?;:])"
+)
+_SERIES_LETTERS = "abcdefghij"
+_PROMPT_SERIES = re.compile(r"\bseries ([a-j])( or later)?\b")
+_PROMPT_SEED = re.compile(r"\b(?:pre-?)?seed\b")
+_TEXT_SERIES = re.compile(r"(?<![a-z])series[\s-]+([a-z])(?![a-z0-9])")
+_US_STATES = (
+    "alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|"
+    "indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|"
+    "montana|nebraska|nevada|new hampshire|new jersey|new mexico|new york|north carolina|north dakota|ohio|oklahoma|"
+    "oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|vermont|virginia|washington|"
+    "west virginia|wisconsin|wyoming"
+)
+# What a text may write for each country a funding prompt names as the headquarters: the name, the adjective, and
+# the cities and regions start-ups there most often give as their base. A bare "US" or "UK" is left out: the text is
+# matched in lower case, where "us" is a pronoun.
+_HQ_PLACES = {
+    "united states": "united states|u.s.|u.s.a.|usa|american|"
+    + _US_STATES
+    + "|san francisco|bay area|silicon valley|new york|nyc|boston|seattle|austin|los angeles|chicago|palo alto|"
+    "menlo park|mountain view|san jose|san diego|denver|miami|atlanta|cambridge, ma|brooklyn|manhattan|"
+    "washington, d.c.|redwood city|sunnyvale|santa clara|pittsburgh|philadelphia|salt lake city|boulder|dallas|houston",
+    "united kingdom": "united kingdom|u.k.|britain|british|england|scotland|scottish|wales|welsh|"
+    "northern ireland|london|manchester|edinburgh|cambridge, uk|oxford|bristol|glasgow|leeds|birmingham",
+    "india": "india|indian|bengaluru|bangalore|mumbai|delhi|new delhi|gurugram|gurgaon|noida|hyderabad|pune|chennai",
+    "france": "france|french|paris|lyon|marseille|toulouse|nantes|lille|bordeaux|grenoble",
+    "germany": "germany|german|berlin|munich|munchen|hamburg|frankfurt|cologne|koln|stuttgart|dusseldorf|leipzig",
+    "canada": "canada|canadian|toronto|montreal|vancouver|ottawa|calgary|waterloo|edmonton|quebec|ontario|"
+    "british columbia|alberta",
+    "japan": "japan|japanese|tokyo|osaka|kyoto|yokohama|fukuoka|nagoya",
+    "switzerland": "switzerland|swiss|zurich|geneva|lausanne|basel|bern|zug|lugano",
+    "australia": "australia|australian|sydney|melbourne|brisbane|perth|adelaide|canberra",
+    "netherlands": "netherlands|dutch|holland|amsterdam|rotterdam|utrecht|eindhoven|the hague|delft",
+    "south korea": "south korea|korea|korean|seoul|busan|pangyo",
+    "israel": "israel|israeli|tel aviv|jerusalem|haifa|herzliya",
+    "singapore": "singapore|singaporean",
+    "italy": "italy|italian|milan|rome|turin|bologna",
+    "china": "china|chinese|beijing|shanghai|shenzhen|hangzhou|guangzhou|suzhou",
+    "spain": "spain|spanish|madrid|barcelona|valencia|seville|malaga",
+    "united arab emirates": "united arab emirates|uae|u.a.e.|emirati|dubai|abu dhabi|sharjah",
+    "sweden": "sweden|swedish|stockholm|gothenburg|malmo",
+    "denmark": "denmark|danish|copenhagen|aarhus",
+}
+
+
+@dataclass
+class _PromptFilters:
+    """The filters a funding or M&A prompt states that a shown text can show, read from the prompt's wording:
+    ``months`` the (year, month) pairs of its date window, ``years`` the years it names (the fallback when no window
+    parses), ``place`` the pattern for its headquarters country, ``series`` the round letters it admits, ``seed``
+    whether it asks for a seed round. A filter the prompt does not state is None or empty and always met."""
+
+    months: frozenset[tuple[int, int]] = frozenset()
+    years: tuple[str, ...] = ()
+    place: re.Pattern[str] | None = None
+    series: frozenset[str] = frozenset()
+    seed: bool = False
+
+    @classmethod
+    def parse(cls, prompt: str | None) -> "_PromptFilters":
+        text = _fold_text(prompt or "")
+        months: list[tuple[int, int]] = []
+        window = _PROMPT_BETWEEN.search(text)
+        iso = _PROMPT_BETWEEN_ISO.search(text)
+        single = _PROMPT_IN_MONTH.search(text)
+        if window:
+            end = (int(window.group(4)), _MONTH_NUMBER[window.group(3)])
+            start = (int(window.group(2) or end[0]), _MONTH_NUMBER[window.group(1)])
+            months = _month_range(start, end)
+        elif iso:
+            months = _month_range((int(iso.group(1)), int(iso.group(2))), (int(iso.group(3)), int(iso.group(4))))
+        elif single:
+            months = [(int(single.group(2)), _MONTH_NUMBER[single.group(1)])]
+        hq = _PROMPT_HQ.search(text)
+        place = _HQ_PLACES.get(hq.group(1).strip()) if hq else None
+        series = _PROMPT_SERIES.search(text)
+        letters = ""
+        if series:
+            # "Series D or later" admits D and every later letter.
+            first = _SERIES_LETTERS.index(series.group(1))
+            letters = _SERIES_LETTERS[first:] if series.group(2) else series.group(1)
+        return cls(
+            frozenset(months),
+            tuple(dict.fromkeys(_YEAR.findall(text))),
+            re.compile(rf"(?<![a-z0-9])(?:{'|'.join(re.escape(p) for p in place.split('|'))})(?![a-z0-9])")
+            if place
+            else None,
+            frozenset(letters),
+            # "any equity stage from pre-seed onward" names seed without asking for it.
+            bool(_PROMPT_SEED.search(text)) and not series and "equity" not in text,
+        )
+
+    def dated(self, text: str) -> bool:
+        """Whether ``text`` writes a date inside the window: a month of it with its year, or, when the window covers
+        whole calendar years, just one of those years. Without a window, a year the prompt names."""
+        if not self.months:
+            return not self.years or any(re.search(rf"(?<!\d){y}(?!\d)", text) for y in self.years)
+        years = {y for y, _ in self.months}
+        if all((y, m) in self.months for y in years for m in range(1, 13)):
+            return any(int(y) in years for y in _YEAR.findall(text))
+        for m in _TEXT_MONTH.finditer(text):
+            year, month = (m.group(2), _MONTH_NUMBER[m.group(1)]) if m.group(1) else (m.group(3), int(m.group(4)))
+            if (int(year), month) in self.months:
+                return True
+        return False
+
+    def staged(self, text: str) -> bool:
+        """Whether ``text`` writes a round of a stage the prompt admits."""
+        if self.series:
+            return any(m.group(1) in self.series for m in _TEXT_SERIES.finditer(text))
+        return not self.seed or bool(_PROMPT_SEED.search(text))
+
+    def met_near(self, text: str, item: list[re.Pattern[str]]) -> bool:
+        """Whether each filter is met within PROMPT_FILTER_WINDOW characters of some mention of the item in ``text``."""
+        spans = [m.span() for p in item for m in p.finditer(text)]
+        near = [text[max(0, s - PROMPT_FILTER_WINDOW) : e + PROMPT_FILTER_WINDOW] for s, e in spans]
+        checks = [self.dated, self.staged] + ([self.place.search] if self.place else [])
+        return bool(near) and all(any(check(part) for part in near) for check in checks)
+
+
+@functools.lru_cache(maxsize=1024)
+def _prompt_filters(prompt: str) -> _PromptFilters:
+    return _PromptFilters.parse(prompt)
+
+
+def _month_range(start: tuple[int, int], end: tuple[int, int]) -> list[tuple[int, int]]:
+    """The (year, month) pairs from ``start`` to ``end``, both included."""
+    out, (y, m) = [], start
+    while (y, m) <= end and len(out) < 120:
+        out.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
 @dataclass
 class _Shown:
     """An episode's evidence folded for matching: URL key -> folded texts, and job-posting URL key -> company."""
@@ -2507,22 +2697,26 @@ class _Item:
     earned: float = 0.0
     violates: bool = False
     ignored: bool = False
+    neutral: bool = False
+    """A backed extra that costs nothing in precision (grade's ``neutral_backed_extras``)."""
 
 
 def _evidence_list_score(items: list[_Item], denominator: int, quality: float | None = None) -> GradeResult:
     """EVIDENCE_SHARE_WEIGHT x share of scored items backed and inside the prompt's filter + the rest x quality x
     precision. quality defaults to the support-weighted recall over ``denominator`` gold items; precision is matched /
-    (matched + unbacked extras + filter breakers + EVIDENCE_SUPPORTED_EXTRA_WEIGHT x backed extras)."""
+    (matched + unbacked extras + filter breakers + EVIDENCE_SUPPORTED_EXTRA_WEIGHT x backed extras), where a backed
+    extra marked ``neutral`` costs 0."""
     scored = [it for it in items if not it.ignored]
     matched = [it for it in scored if it.gold and not it.violates]
     violating = [it for it in scored if it.violates]
     extras = [it for it in scored if not it.gold and not it.violates]
     backed_extras = sum(it.supported for it in extras)
+    neutral_extras = sum(it.supported and it.neutral for it in extras)
     unbacked_extras = len(extras) - backed_extras
     if quality is None:
         earned = sum(it.earned * (1.0 if it.supported else EVIDENCE_UNSUPPORTED_CREDIT) for it in matched)
         quality = min(1.0, earned / denominator) if denominator else 1.0
-    cost = len(violating) + unbacked_extras + EVIDENCE_SUPPORTED_EXTRA_WEIGHT * backed_extras
+    cost = len(violating) + unbacked_extras + EVIDENCE_SUPPORTED_EXTRA_WEIGHT * (backed_extras - neutral_extras)
     kept = max(len(matched), 1)
     precision = kept / (kept + cost) if matched or not denominator else 0.0
     backed = [it for it in scored if it.supported and not it.violates]
@@ -2537,6 +2731,7 @@ def _evidence_list_score(items: list[_Item], denominator: int, quality: float | 
                 "supported_gold": sum(it.supported for it in matched),
                 "unsupported_gold": sum(not it.supported for it in matched),
                 "supported_extras": backed_extras,
+                "neutral_extras": neutral_extras,
                 "unsupported_extras": unbacked_extras,
                 "filter_violations": len(violating),
                 "share": share,
@@ -2554,6 +2749,28 @@ class _EvidenceTask:
 
     shown: _Shown
     prompt: str | None
+    hiring_near_credit: float = HIRING_RANK_NEAR_CREDIT
+    neutral_extras: bool = False
+    """Backed extras cost nothing in precision (set for the rules grade's ``neutral_backed_extras`` names)."""
+    neutral_extra_backing: str = "named"
+    """Which backed extras ``neutral_extras`` frees (:data:`NEUTRAL_EXTRA_BACKINGS`)."""
+
+    def prompt_years(self) -> list[str]:
+        """The four-digit years the prompt writes."""
+        return list(dict.fromkeys(_YEAR.findall(self.prompt or "")))
+
+    def dated(self, text: str) -> bool:
+        """Whether ``text`` writes a year the prompt names; true when the prompt names none."""
+        years = self.prompt_years()
+        return not years or any(re.search(rf"(?<!\d){y}(?!\d)", text) for y in years)
+
+    def meets_prompt(self, text: str, item: list[re.Pattern[str]]) -> bool:
+        """Whether ``text`` shows the item inside the prompt's filters as ``neutral_extra_backing`` reads them: under
+        "prompt_filters" each filter met near a mention of the item (:meth:`_PromptFilters.met_near`), under "dated"
+        a year the prompt names anywhere in it."""
+        if self.neutral_extra_backing == "prompt_filters":
+            return _prompt_filters(self.prompt or "").met_near(text, item)
+        return self.dated(text)
 
     def company_patterns(self, fallback: str = "") -> list[re.Pattern[str]] | None:
         """Patterns for the company the prompt asks about (``fallback`` when no template cue finds one), and the
@@ -2596,13 +2813,18 @@ def _evidence_funding_screen(pred: dict[str, Any], gold: dict[str, Any], task: _
             if g is not None
         )
         forms = _patterns(_item_forms(name, rounds[hits[0]] if hits else None))
-        supported = bool(amount) and any(
-            _mentions(t, forms)
-            and any(1 / FUNDING_BACKING_RATIO <= a / amount <= FUNDING_BACKING_RATIO for a in text_amounts(t))
+        backing = [
+            t
             for _, t in texts
-        )
+            if amount
+            and _mentions(t, forms)
+            and any(1 / FUNDING_BACKING_RATIO <= a / amount <= FUNDING_BACKING_RATIO for a in text_amounts(t))
+        ]
         violates = floor is not None and amount is not None and amount < floor
-        items.append(_Item(name, bool(fresh), supported, earned, violates))
+        neutral = task.neutral_extras and (
+            task.neutral_extra_backing == "named" or any(task.meets_prompt(t, forms) for t in backing)
+        )
+        items.append(_Item(name, bool(fresh), bool(backing), earned, violates, neutral=neutral))
     return _evidence_list_score(items, min(len(rounds), FUNDING_SCREEN_MAX_LISTED))
 
 
@@ -2623,8 +2845,26 @@ def _evidence_mna_screen(pred: dict[str, Any], gold: dict[str, Any], task: _Evid
             taken.add(i)
         forms = _patterns(_item_forms(name, targets[i] if i is not None else None))
         supported = _backing(task.shown, texts, forms, [acquirer] if acquirer else [])
-        items.append(_Item(name, i is not None, supported, 1.0 if i is not None else 0.0))
+        neutral = task.neutral_extras and (
+            task.neutral_extra_backing == "named"
+            or _backing(
+                task.shown,
+                [(k, t) for k, t in texts if task.meets_prompt(t, forms)],
+                forms,
+                [_without_and_co(acquirer, task.prompt)] if acquirer else [],
+            )
+        )
+        items.append(_Item(name, i is not None, supported, 1.0 if i is not None else 0.0, neutral=neutral))
     return _evidence_list_score(items, min(len(targets), MNA_SCREEN_MAX_LISTED))
+
+
+def _without_and_co(patterns: list[re.Pattern[str]], prompt: str | None) -> list[re.Pattern[str]]:
+    """``patterns`` where a match followed by "& Co" or "and Co" does not count, unless the prompt's company is written
+    so: the bare first word of "Merck Group" must not back a deal "Merck & Co" made."""
+    found = prompt_company(prompt)
+    if found and _AND_CO.search(_fold_text(found[0])):
+        return patterns
+    return [re.compile(p.pattern + r"(?!" + _AND_CO.pattern + r")") for p in patterns]
 
 
 def _team_words_shown(name: str, company: str, text: str) -> bool:
@@ -2772,7 +3012,7 @@ def _evidence_hiring(pred: dict[str, Any], gold: dict[str, Any], task: _Evidence
         for cr, b in zip(credits, backed, strict=True)
     ]
     gated = [
-        a and backed[hi] and backed[lo] and min(credits[hi], credits[lo]) >= HIRING_RANK_NEAR_CREDIT
+        a and backed[hi] and backed[lo] and min(credits[hi], credits[lo]) >= task.hiring_near_credit
         for (hi, lo), a in zip(pairs, agrees, strict=True)
     ]
     order = sum(gated) / len(pairs) if pairs else None
@@ -2940,10 +3180,26 @@ GRADING_RULES: dict[str, GradingRule] = {
 }
 
 # The rules hiring_order_gate switches, each with its grader that takes the gate.
-HIRING_GATED_RULES: dict[str, Callable[[dict[str, Any], dict[str, Any], str], GradeResult]] = {
+HIRING_GATED_RULES: dict[str, Callable[[dict[str, Any], dict[str, Any], str, float], GradeResult]] = {
     "hiring_rank_tied": _grade_hiring_rank_tied,
     "hiring_rank_range_tied": _grade_hiring_rank_range_tied,
 }
+
+
+def check_neutral_backed_extras(rules: Iterable[str], backing: str) -> frozenset[str]:
+    """``rules`` as a set. Raises ``ValueError`` for a rule outside :data:`NEUTRAL_EXTRA_RULES` or a ``backing`` outside
+    :data:`NEUTRAL_EXTRA_BACKINGS`."""
+    if isinstance(rules, str):
+        raise ValueError(f"neutral_backed_extras must be a list of rules, got the string {rules!r}")
+    out = frozenset(rules)
+    unknown = sorted(out - set(NEUTRAL_EXTRA_RULES))
+    if unknown:
+        raise ValueError(
+            f"neutral_backed_extras takes only {', '.join(NEUTRAL_EXTRA_RULES)}, got {', '.join(map(repr, unknown))}"
+        )
+    if backing not in NEUTRAL_EXTRA_BACKINGS:
+        raise ValueError(f"neutral_extra_backing must be one of {', '.join(NEUTRAL_EXTRA_BACKINGS)}, got {backing!r}")
+    return out
 
 
 def grade(
@@ -2956,6 +3212,9 @@ def grade(
     evidence_credit: str = "off",
     evidence: EpisodeEvidence | None = None,
     prompt: str | None = None,
+    hiring_near_credit: float = HIRING_RANK_NEAR_CREDIT,
+    neutral_backed_extras: Iterable[str] = (),
+    neutral_extra_backing: str = "named",
 ) -> GradeResult:
     """Score ``predicted`` (the parsed answer, ``None`` on a parse failure) against ``gold`` under ``rule``; the score
     is clamped to ``[0, 1]`` (``[-1, 1]`` under a ``signed`` rule) and rounded to 6 places. A malformed prediction
@@ -2967,7 +3226,11 @@ def grade(
     rule alone. ``evidence_credit`` "on" grades the rules in :data:`EVIDENCE_RULES` by what ``evidence``, the
     episode's :class:`EpisodeEvidence`, backs, reading the company and the amount floor from ``prompt`` (the comment
     above :data:`EVIDENCE_CREDIT_MODES` states the rule); those rules raise ``ValueError`` without ``evidence``, and
-    hiring order is gated "near" whatever ``hiring_order_gate`` says. Raises ``ValueError`` for an unknown rule or a gold answer the rule cannot read, and ``TypeError`` for a
+    hiring order is gated "near" whatever ``hiring_order_gate`` says. ``hiring_near_credit`` (0 < x <= 1) is the count
+    credit both companies of a pair need for order credit wherever hiring order is gated "near".
+    ``neutral_backed_extras`` (rules of :data:`NEUTRAL_EXTRA_RULES`) are the evidence rules whose backed extras cost
+    nothing in precision; ``neutral_extra_backing`` (:data:`NEUTRAL_EXTRA_BACKINGS`) picks which backed extras those
+    are. Unbacked extras and filter breakers keep their cost. Raises ``ValueError`` for an unknown rule or a gold answer the rule cannot read, and ``TypeError`` for a
     gold that is not a JSON object: those are dataset faults, not model errors."""
     if hiring_order_gate not in HIRING_ORDER_GATES:
         raise ValueError(
@@ -2975,8 +3238,11 @@ def grade(
         )
     if evidence_credit not in EVIDENCE_CREDIT_MODES:
         raise ValueError(f"evidence_credit must be one of {', '.join(EVIDENCE_CREDIT_MODES)}, got {evidence_credit!r}")
+    if not 0 < hiring_near_credit <= 1:
+        raise ValueError(f"hiring_near_credit must be in (0, 1], got {hiring_near_credit!r}")
     if rule not in GRADING_RULES:
         raise ValueError(f"unknown grading rule {rule!r}; known rules: {', '.join(sorted(GRADING_RULES))}")
+    neutral_rules = check_neutral_backed_extras(neutral_backed_extras, neutral_extra_backing)
     if isinstance(gold, str):
         gold = json.loads(gold)
     if not isinstance(gold, dict):
@@ -2987,13 +3253,23 @@ def grade(
     if evidence_credit == "on" and rule in EVIDENCE_RULES:
         if evidence is None:
             raise ValueError(f"evidence_credit on: {rule} needs the episode's evidence (evidence)")
-        result = EVIDENCE_RULES[rule](predicted, gold, _EvidenceTask(_Shown.build(evidence), prompt))
+        result = EVIDENCE_RULES[rule](
+            predicted,
+            gold,
+            _EvidenceTask(
+                _Shown.build(evidence),
+                prompt,
+                hiring_near_credit,
+                neutral_extras=rule in neutral_rules,
+                neutral_extra_backing=neutral_extra_backing,
+            ),
+        )
     elif rule in SHOWN_URL_RULES:
         result = _grade_open_stack_grounded(predicted, gold, shown_urls, prior=SHOWN_URL_RULES[rule])
     elif rule in SHOWN_TEXT_RULES:
         result = _grade_open_stack_grounded_named(predicted, gold, shown_texts)
     elif rule in HIRING_GATED_RULES:
-        result = HIRING_GATED_RULES[rule](predicted, gold, hiring_order_gate)
+        result = HIRING_GATED_RULES[rule](predicted, gold, hiring_order_gate, hiring_near_credit)
     else:
         result = GRADING_RULES[rule].grade(predicted, gold)
     result.score = round(max(floor, min(1.0, float(result.score))), 6)

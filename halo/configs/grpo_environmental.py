@@ -851,3 +851,14 @@ class EnvironmentalGRPOScriptArguments(PromptDatasetArguments, CommonScriptArgum
     context_fields: list[str] | None = field(
         default=None, metadata={"help": "Further dataset columns passed to the environment as context."}
     )
+    init_adapter_from: str | None = field(
+        default=None,
+        metadata={
+            "help": "A checkpoint-N directory of an earlier adapter run whose LoRA adapters (attention and expert) "
+            "this run starts from, before the first weight push. Only the adapters load: step count, optimizer, LR "
+            "schedule, RNG, data position and pending prefetch rounds start fresh, so the dataset, max_steps and "
+            "schedule may differ. The adapter targets, rank and scaling must match. Ignored, with a log line, when "
+            "resume_from_checkpoint resumes this run's own checkpoint, which carries trained adapters. "
+            "See agent-docs/training-methods/async-grpo/setup.md#warm-start-from-another-runs-adapter."
+        },
+    )

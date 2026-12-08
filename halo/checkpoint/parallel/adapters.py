@@ -24,6 +24,7 @@ from halo.checkpoint.adapters import (
     is_expert_lora_key,
     lora_scaling_mismatch,
     read_adapter_file,
+    warm_start_adapter_dir,
     write_adapter_config,
     write_adapter_file,
     write_mixed_adapter_config,
@@ -58,7 +59,14 @@ from halo.models.introspection.unwrapping import (
     unwrap_toolkit_wrappers,
 )
 from halo.models.moe.family_specs import inkling2_pre_524_adapter_reason
-from halo.runtime.consensus import DeferredRankFailure, agree_across_ranks, barrier_on_exit, reject_across_ranks
+from halo.runtime.collectives import barrier
+from halo.runtime.consensus import (
+    DeferredRankFailure,
+    agree_across_ranks,
+    barrier_on_exit,
+    rank0_verdict,
+    reject_across_ranks,
+)
 from halo.runtime.dtensor import copy_full_tensor, gather_full_tensors
 from halo.runtime.filesystem import fs_aware_makedirs
 from halo.runtime.ranks import is_global_main_process
@@ -458,3 +466,25 @@ def restore_adapters(checkpoint: str, model, *, is_cp_mode: bool) -> str | None:
             f"Restored adapters from {loaded_path} ({len(expert_state)} expert + {len(attn_state)} attention tensors)"
         )
     return loaded_path
+
+
+def warm_start_adapters(checkpoint: str, model, *, is_cp_mode: bool) -> str:
+    """COLLECTIVE. Load another run's trained adapters from ``checkpoint`` into ``model`` before training starts, the
+    weight half of a resume without its trainer state. Returns the adapter file read; raises on every rank when there
+    is none, or under :func:`restore_adapters`' refusals."""
+    adapter_dir = rank0_verdict(
+        partial(warm_start_adapter_dir, checkpoint), f"Probing init_adapter_from {checkpoint}", ValueError
+    )
+    loaded = restore_adapters(adapter_dir, model, is_cp_mode=is_cp_mode)
+    if loaded is None:
+        raise RuntimeError(
+            f"init_adapter_from: no rank could read an adapter file under {adapter_dir}, so the run would train "
+            f"from fresh adapters. Check that the checkpoint is complete on every node."
+        )
+    barrier()
+    if is_global_main_process():
+        logger.info(
+            f"Warm start: adapters loaded from {loaded}; step count, optimizer, LR schedule and data position start "
+            f"fresh."
+        )
+    return loaded

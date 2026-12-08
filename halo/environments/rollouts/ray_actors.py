@@ -297,7 +297,10 @@ class EnvironmentActor:
             max_episode_tokens=config.max_episode_tokens,
             max_answer_tokens=config.max_answer_tokens,
         )
-        request = partial(self._generate_turn, self._http_client, server_url, sync_expiries)
+        # A row whose schema differs from the environment's sends its own; otherwise the actor's cached one goes out.
+        episode_tools = env.tools_schema_for(context)
+        tools = None if episode_tools == env.get_tools_schema() else episode_tools
+        request = partial(self._generate_turn, self._http_client, server_url, sync_expiries, tools=tools)
         played = await play_episode(
             env,
             prompt,
@@ -340,10 +343,22 @@ class EnvironmentActor:
         config: RolloutConfig,
         effort: EpisodeEffort,
         uses_tools: bool = True,
+        *,
+        tools: list[dict] | None = None,
     ) -> TurnGeneration:
-        """A genuine client 4xx or a shutdown error is terminal; any other transport or engine fault retries."""
+        """A genuine client 4xx or a shutdown error is terminal; any other transport or engine fault retries.
+        ``tools`` is the episode's schema where it differs from the environment's (``tools_schema_for``)."""
         return await generate_turn(
-            partial(self._generate, client, server_url, messages, config, effort.level, uses_tools),
+            partial(
+                self._generate,
+                client,
+                server_url,
+                messages,
+                config,
+                effort.level,
+                uses_tools,
+                *(() if tools is None else (tools,)),
+            ),
             config,
             retry_on=(TimeoutError, aiohttp.ClientError, RuntimeError),
             giveup=_should_giveup,
@@ -359,11 +374,12 @@ class EnvironmentActor:
         config: RolloutConfig,
         reasoning_effort: str | None = None,
         uses_tools: bool = True,
+        tools: list[dict] | None = None,
     ) -> TurnGeneration:
         """One chat-completions request, and a ``/detokenize`` for a call cut at the cap, each under
         ``config.request_timeout`` of engine-serving time. Raw aiohttp, since the server URL is chosen per call."""
         url = _http_url(server_url.rstrip("/"))
-        payload = self._build_payload(messages, config, reasoning_effort, uses_tools)
+        payload = self._build_payload(messages, config, reasoning_effort, uses_tools, tools)
 
         async def _exchange() -> dict:
             async with client.post(f"{url}/v1/chat/completions", json=payload) as resp:
@@ -393,8 +409,11 @@ class EnvironmentActor:
         config: RolloutConfig,
         reasoning_effort: str | None = None,
         uses_tools: bool = True,
+        tools: list[dict] | None = None,
     ) -> dict[str, Any]:
-        return build_payload(messages, config, reasoning_effort, self._tools_schema if uses_tools else None)
+        """``tools`` is the episode's schema; ``None`` sends the environment's."""
+        schema = self._tools_schema if tools is None else tools
+        return build_payload(messages, config, reasoning_effort, schema if uses_tools else None)
 
     async def shutdown(self):
         """Idempotent; called by RolloutManager.shutdown."""

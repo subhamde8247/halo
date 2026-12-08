@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from halo.environments.tasks.gtm_research.job_functions import JOB_FUNCTIONS
+
 WEB_SEARCH = "web_search"
 FETCH_PAGE = "fetch_page"
 SEARCH_JOB_BOARD = "search_job_board"
@@ -169,9 +171,27 @@ _JOB_BOARD_EXTRA_PARAMETERS_V2: dict[str, dict[str, Any]] = {
 }
 
 
-def tool_parameters(tool_view: str) -> dict[str, dict[str, Any]]:
+# search_job_board's opt-in ``function`` argument (v2 only), and the sentence it adds to the tool's description.
+JOB_BOARD_FUNCTION_PARAMETER: dict[str, Any] = {
+    "type": "string",
+    "enum": list(JOB_FUNCTIONS),
+    "description": (
+        "Optional: keep only jobs whose title is in this function, by a fixed title rule: software_data (software, "
+        "data, analytics and other engineering roles, not hardware or field engineering), sales, marketing, "
+        "finance, hr (recruiting and people roles) or legal. Applied after location and posted_after and before "
+        "keyword."
+    ),
+}
+JOB_BOARD_FUNCTION_DESCRIPTION = (
+    " With function, matched_function counts the jobs whose title is in that function (function_rule names the "
+    "rule), and the counts, labels and listed jobs cover only those."
+)
+
+
+def tool_parameters(tool_view: str, function_filter: bool = False) -> dict[str, dict[str, Any]]:
     """The parameter schemas the model is shown: ``TOOL_PARAMETERS`` under v1; under v2 search_job_board's reworded
-    and joined by ``page_size`` and ``match``. Snapshot keys always read ``TOOL_PARAMETERS``."""
+    and joined by ``page_size`` and ``match``, and by ``function`` when ``function_filter``. Snapshot keys always read
+    ``TOOL_PARAMETERS``."""
     if tool_view == "v1":
         return TOOL_PARAMETERS
     board = TOOL_PARAMETERS[SEARCH_JOB_BOARD]
@@ -181,12 +201,18 @@ def tool_parameters(tool_view: str) -> dict[str, dict[str, Any]]:
         else spec
         for k, spec in board["properties"].items()
     }
-    v2_board = {**board, "properties": {**props, **_JOB_BOARD_EXTRA_PARAMETERS_V2}}
+    extra = {**_JOB_BOARD_EXTRA_PARAMETERS_V2}
+    if function_filter:
+        extra["function"] = JOB_BOARD_FUNCTION_PARAMETER
+    v2_board = {**board, "properties": {**props, **extra}}
     return {**TOOL_PARAMETERS, SEARCH_JOB_BOARD: v2_board}
 
 
-def tool_descriptions(limits: ToolOutputLimits, tool_view: str = "v1") -> dict[str, str]:
-    """gtm_bench's descriptions with the sizes the model actually reads; v2 rewords search_job_board's."""
+def tool_descriptions(
+    limits: ToolOutputLimits, tool_view: str = "v1", function_filter: bool = False
+) -> dict[str, str]:
+    """gtm_bench's descriptions with the sizes the model actually reads; v2 rewords search_job_board's, and
+    ``function_filter`` adds what its ``function`` argument returns."""
     descriptions = {
         WEB_SEARCH: "Search the web. Returns up to max_results results, each with title, url and snippet.",
         FETCH_PAGE: (
@@ -207,7 +233,9 @@ def tool_descriptions(limits: ToolOutputLimits, tool_view: str = "v1") -> dict[s
         ),
     }
     if tool_view == "v2":
-        descriptions[SEARCH_JOB_BOARD] = JOB_BOARD_DESCRIPTION_V2
+        descriptions[SEARCH_JOB_BOARD] = JOB_BOARD_DESCRIPTION_V2 + (
+            JOB_BOARD_FUNCTION_DESCRIPTION if function_filter else ""
+        )
     return descriptions
 
 

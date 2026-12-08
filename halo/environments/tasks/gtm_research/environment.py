@@ -48,9 +48,11 @@ from halo.environments.tasks.gtm_research.grading import (
     GRADING_RULES,
     HIRING_GATED_RULES,
     HIRING_ORDER_GATES,
+    HIRING_RANK_NEAR_CREDIT,
     SHOWN_TEXT_RULES,
     SHOWN_URL_RULES,
     EpisodeEvidence,
+    check_neutral_backed_extras,
     grade,
     parse_answer,
 )
@@ -77,7 +79,11 @@ from halo.environments.tasks.gtm_research.snapshots import (
     ToolMode,
     is_snapshot_miss,
 )
-from halo.environments.tasks.gtm_research.task_rows import ANSWER_FORMAT_BLOCK_COLUMN, GRADING_RULE_COLUMN
+from halo.environments.tasks.gtm_research.task_rows import (
+    ANSWER_FORMAT_BLOCK_COLUMN,
+    GRADING_RULE_COLUMN,
+    JOB_BOARD_FUNCTION_FILTER_COLUMN,
+)
 from halo.environments.tasks.gtm_research.tool_schemas import (
     DEFAULT_TOOL_VIEW,
     FETCH_PAGE,
@@ -259,6 +265,39 @@ def unparsed_arguments_error(tool: NativeTool, raw: Any) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+# job_board_function_filter's settings: off, on for every episode, or per_task, where a row's
+# JOB_BOARD_FUNCTION_FILTER_COLUMN turns it on for that episode only.
+FUNCTION_FILTER_MODES = ("off", "on", "per_task")
+# The episode's own function-filter switch under per_task, set at reset from the row.
+FUNCTION_FILTER_KEY = "job_board_function_filter"
+
+
+def function_filter_mode(value: Any) -> str:
+    """job_board_function_filter as one of :data:`FUNCTION_FILTER_MODES`; a bool is off or on, as the setting was
+    first written. Raises ``ValueError`` for anything else."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if value in FUNCTION_FILTER_MODES:
+        return value
+    raise ValueError(f"job_board_function_filter must be one of {', '.join(FUNCTION_FILTER_MODES)}, got {value!r}")
+
+
+def row_function_filter(context: dict[str, Any]) -> bool | None:
+    """The row's :data:`JOB_BOARD_FUNCTION_FILTER_COLUMN` as a bool; ``None`` when the cell is empty (a family the
+    filter was never decided for, which runs without it). Raises ``ValueError`` for a value that is not a boolean."""
+    value = context.get(JOB_BOARD_FUNCTION_FILTER_COLUMN)
+    if value is None or isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("", "none", "nan"):
+        return None
+    if text in ("true", "1", "yes"):
+        return True
+    if text in ("false", "0", "no"):
+        return False
+    raise ValueError(f"row {JOB_BOARD_FUNCTION_FILTER_COLUMN} must be true, false or empty, got {value!r}")
+
+
 def grading_rule(context: dict[str, Any]) -> str:
     return str(context.get(GRADING_RULE_COLUMN) or context.get("family") or "")
 
@@ -335,6 +374,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         slice_by_task: bool = False,
         hiring_order_gate: str = "off",
         evidence_credit: str = "off",
+        hiring_near_credit: float = HIRING_RANK_NEAR_CREDIT,
+        job_board_function_filter: bool | str = False,
+        neutral_backed_extras: Sequence[str] = (),
+        neutral_extra_backing: str = "named",
         **kwargs,
     ):
         """``tool_mode``: ``replay`` serves only recorded results (a miss answers "not in snapshot"), ``record`` calls
@@ -373,7 +416,20 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         ``episode/hiring_count_credit``. ``evidence_credit``: ``off`` grades as gtm_bench does; ``on`` grades the rules
         in grading's ``EVIDENCE_RULES`` by what the episode's own tool results back (hiring order gated ``near``), and
         each such episode logs ``episode/supported_items``, ``episode/unsupported_extras`` and
-        ``episode/evidence_credit``."""
+        ``episode/evidence_credit``. ``hiring_near_credit``: the count credit (0 < x <= 1) both companies of a pair
+        need for order credit wherever hiring order is gated ``near``; grading's ``HIRING_RANK_NEAR_CREDIT`` when
+        unset. ``job_board_function_filter`` (``tool_view`` v2 only): search_job_board gains a ``function`` argument
+        that keeps only jobs whose title job_functions' frozen rule puts in that function, and its result gains
+        ``matched_function`` and ``function_rule``; off, the schema and results are as before. It is ``off``, ``on``
+        (true and false still read as on and off) or ``per_task``: the row's ``job_board_function_filter`` column
+        (true, false or empty, which is false) turns it on for that episode, whose requests carry the matching schema
+        and whose search_job_board refuses ``function`` when off; the column must be in ``context_fields``, and a
+        hiring row is sliced ``hiring_filter/on`` or ``/off``. ``neutral_backed_extras`` (grading's
+        ``NEUTRAL_EXTRA_RULES``): under ``evidence_credit`` on, those rules' backed extras cost nothing in precision;
+        ``neutral_extra_backing`` (grading's ``NEUTRAL_EXTRA_BACKINGS``) picks which backed extras: ``named`` every one
+        the usual check backs, ``dated`` only one whose backing text also writes a year the prompt names,
+        ``prompt_filters`` only one whose backing text shows, near the item, the date window, headquarters place and
+        round stage the prompt states. Empty grades as before."""
         owner = type(self).__name__
         if tool_mode not in TOOL_MODES:
             raise ValueError(f"{owner}: tool_mode must be one of {', '.join(TOOL_MODES)}, got {tool_mode!r}")
@@ -440,7 +496,18 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             raise ValueError(f"{owner}: {exc}") from None
         require_finite(owner, gt=0, job_board_budget_s=job_board_budget_s)
         require_finite(owner, gt=0, fetch_deadline_s=fetch_deadline_s, tool_call_timeout_s=tool_call_timeout_s)
-        require_bool(owner, render_fallback=render_fallback, slice_by_task=slice_by_task)
+        require_bool(
+            owner,
+            render_fallback=render_fallback,
+            slice_by_task=slice_by_task,
+        )
+        try:
+            function_filter = function_filter_mode(job_board_function_filter)
+            neutral_rules = check_neutral_backed_extras(neutral_backed_extras, neutral_extra_backing)
+        except ValueError as exc:
+            raise ValueError(f"{owner}: {exc}") from None
+        if function_filter != "off" and tool_view != "v2":
+            raise ValueError(f"{owner}: job_board_function_filter needs tool_view v2, got {tool_view!r}")
         if hiring_order_gate not in HIRING_ORDER_GATES:
             raise ValueError(
                 f"{owner}: hiring_order_gate must be one of {', '.join(HIRING_ORDER_GATES)}, got {hiring_order_gate!r}"
@@ -449,6 +516,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             raise ValueError(
                 f"{owner}: evidence_credit must be one of {', '.join(EVIDENCE_CREDIT_MODES)}, got {evidence_credit!r}"
             )
+        require_finite(owner, gt=0, le=1, hiring_near_credit=hiring_near_credit)
         if tool_call_timeout_s <= max(job_board_budget_s, fetch_deadline_s):
             raise ValueError(
                 f"{owner}: tool_call_timeout_s ({tool_call_timeout_s:g}) must exceed job_board_budget_s "
@@ -491,6 +559,9 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         # Starts no thread until the first call.
         self._tool_call_pool = ThreadPoolExecutor(TOOL_CALL_WORKERS, thread_name_prefix="gtm-tool-call")
         self.tool_view = tool_view
+        self.job_board_function_filter = function_filter
+        self.neutral_backed_extras = neutral_rules
+        self.neutral_extra_backing = neutral_extra_backing
         # The live tools' disk cache, where v2 finds the board a live search_job_board call just read.
         self._board_cache = DiskCache(self.live_settings.cache_dir)
         self.provider_fetch = provider_fetch
@@ -511,18 +582,33 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         self.slice_by_task = slice_by_task
         self.hiring_order_gate = hiring_order_gate
         self.evidence_credit = evidence_credit
+        self.hiring_near_credit = float(hiring_near_credit)
         self._tools: RecordedTools | None = None
         self._tools_lock = threading.Lock()
         self._info_lock = threading.Lock()
+        # Under per_task the registry carries the function argument, and a filter-off episode's requests and argument
+        # checks use this one, which does not.
+        self._registry_without_function = self._build_registry(False) if function_filter == "per_task" else None
         super().__init__(
-            tool_registry=self._build_registry(),
+            tool_registry=self._build_registry(function_filter != "off"),
             system_prompt=SYSTEM_PROMPT if system_prompt is None else system_prompt,
             **kwargs,
         )
 
-    def _build_registry(self) -> NativeToolRegistry:
-        descriptions = tool_descriptions(self.limits, self.tool_view)
-        schemas = tool_parameters(self.tool_view)
+    def tools_schema_for(self, context: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Under per_task, the schema of the row's function-filter setting; otherwise :meth:`get_tools_schema`."""
+        if self._registry_without_function is not None and not row_function_filter(context or {}):
+            return self._registry_without_function.to_openai_tools()
+        return self.get_tools_schema()
+
+    def _episode_function_filter(self, trajectory: Trajectory | None) -> bool:
+        if self.job_board_function_filter != "per_task":
+            return self.job_board_function_filter == "on"
+        return trajectory is not None and bool(trajectory.info.get(FUNCTION_FILTER_KEY))
+
+    def _build_registry(self, function_filter: bool) -> NativeToolRegistry:
+        descriptions = tool_descriptions(self.limits, self.tool_view, function_filter)
+        schemas = tool_parameters(self.tool_view, function_filter)
         handlers = {
             WEB_SEARCH: self._bounded(WEB_SEARCH, self._web_search),
             FETCH_PAGE: self._bounded(FETCH_PAGE, self._fetch_page),
@@ -598,6 +684,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         page: int | None = None,
         page_size: int | None = None,
         match: str | None = None,
+        function: str | None = None,
     ) -> str:
         args = {
             "company": company,
@@ -609,6 +696,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             "page": page,
             "page_size": page_size,
             "match": match,
+            "function": function,
         }
         return self._call_tool(SEARCH_JOB_BOARD, args)
 
@@ -668,7 +756,12 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if self.tool_view == "v2" and name == SEARCH_JOB_BOARD:
             tools = self.recorded_tools()
             board_jobs = BoardJobs(tools.frozen if isinstance(tools.frozen, FrozenBoards) else None, self._board_cache)
-            result = search_job_board_v2(args, functools.partial(self._run_tool, name), board_jobs)
+            result = search_job_board_v2(
+                args,
+                functools.partial(self._run_tool, name),
+                board_jobs,
+                self._episode_function_filter(self.active_trajectory()),
+            )
             return json.dumps(cut_job_snippets(result, self.limits), ensure_ascii=False)
         view = view_result(name, args, self._run_tool(name, recording_args(name, args)), self.limits)
         if self.tool_view == "v2" and name == WEB_SEARCH:
@@ -698,6 +791,9 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
     ) -> dict[str, Any]:
         """Under ``tool_view`` v2 a call whose arguments were not valid JSON is refused with the shape they should have
         had; the refusal is booked as any other refused call."""
+        if self._registry_without_function is not None and not self._episode_function_filter(trajectory):
+            # A filter-off episode binds against the schema it was shown, so a function argument is refused.
+            tool = self._registry_without_function.get(tool.name) or tool
         if self.tool_view == "v2" and set(arguments) == {UNPARSED_ARGUMENTS_KEY}:
             raise ToolArgumentError(unparsed_arguments_error(tool, arguments[UNPARSED_ARGUMENTS_KEY]))
         return super()._admit_tool_call(tool, arguments, trajectory, for_async=for_async)
@@ -1009,6 +1105,16 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         task_id = str(context.get("task_id") or "")
         if self.slice_by_task and task_id:
             slices["task"] = task_id
+        if self.job_board_function_filter == "per_task":
+            if JOB_BOARD_FUNCTION_FILTER_COLUMN not in context:
+                raise ValueError(
+                    f"gtm_research: job_board_function_filter per_task reads the row's {JOB_BOARD_FUNCTION_FILTER_COLUMN}"
+                    f" column; add it to context_fields (task {task_id or '?'})"
+                )
+            row_filter = row_function_filter(context)
+            trajectory.info[FUNCTION_FILTER_KEY] = bool(row_filter)
+            if row_filter is not None:
+                slices["hiring_filter"] = "on" if row_filter else "off"
         trajectory.info[EPISODE_SLICES_KEY] = slices
         trajectory.info[SNAPSHOT_MISSES_KEY] = 0
         trajectory.info[FROZEN_ANSWERS_KEY] = 0
@@ -1072,7 +1178,16 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
                 "prompt": self._task_prompt(trajectory),
             }
         try:
-            result = grade(rule, predicted, gold, **shown, hiring_order_gate=self.hiring_order_gate)
+            result = grade(
+                rule,
+                predicted,
+                gold,
+                **shown,
+                hiring_order_gate=self.hiring_order_gate,
+                hiring_near_credit=self.hiring_near_credit,
+                neutral_backed_extras=self.neutral_backed_extras,
+                neutral_extra_backing=self.neutral_extra_backing,
+            )
         except (ValueError, TypeError, KeyError) as exc:
             return self._invalid_grade(trajectory, f"gold_error: {rule}: {type(exc).__name__}: {exc}"[:300])
         trajectory.info[GRADE_KEY] = {
@@ -1085,7 +1200,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             gate = "near" if self._grades_evidence(rule) else self.hiring_order_gate
             trajectory.info[GRADE_KEY]["hiring"] = hiring_grade_parts(result.breakdown, gate)
         if self._grades_evidence(rule):
-            trajectory.info[GRADE_KEY]["evidence"] = evidence_grade_parts(result.breakdown)
+            parts = evidence_grade_parts(result.breakdown)
+            if rule in self.neutral_backed_extras:
+                parts["neutral_extras"] = float((result.breakdown.get("evidence") or {}).get("neutral_extras") or 0)
+            trajectory.info[GRADE_KEY]["evidence"] = parts
         return self._signed_grade(result.score)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
@@ -1117,6 +1235,8 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if evidence:
             metrics["episode/supported_items"] = evidence["supported_items"]
             metrics["episode/unsupported_extras"] = evidence["unsupported_extras"]
+            if "neutral_extras" in evidence:
+                metrics["episode/neutral_extras"] = evidence["neutral_extras"]
             metrics["episode/evidence_credit"] = evidence["share"]
         if QUOTA_REMAINING_KEY in trajectory.info:
             metrics["episode/search_quota_remaining"] = float(trajectory.info[QUOTA_REMAINING_KEY])

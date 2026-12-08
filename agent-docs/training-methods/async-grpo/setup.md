@@ -181,6 +181,23 @@ The same file carries the run's halting counters, so a resume at another world s
 
 ![Two rollout servers with prefetch: step time is sync + max(round, update)](../../assets/diagrams/environmental_grpo_multi_server.png)
 
+### Warm start from another run's adapter
+
+`init_adapter_from: <run>/checkpoints/checkpoint-N` starts a new run from an earlier adapter run's trained LoRA, for
+when a run is stopped, its tasks redesigned, and training should go on from the adapter rather than from the base.
+Only the adapters load, through the same `restore_adapters` a resume uses (`resume_adapter/` for a
+`merge_expert_lora_on_save` checkpoint), before the train-begin push, so the first rollouts already sample the loaded
+policy. Everything else starts fresh: `global_step` 0, a new optimizer and LR schedule (warmup included), RNG from `seed`,
+the new dataset from its first row, and no resubmitted prefetch rounds or halting counters.
+
+- The checkpoint must be an adapter checkpoint whose targets, `lora_r` and scaling match this run's; a mismatch
+  raises on every rank before any copy.
+- A `resume_from_checkpoint` that picks a checkpoint takes precedence and logs that `init_adapter_from` is ignored,
+  so a preempted warm-started run resumes with its unchanged config.
+- `resume_from_checkpoint` pointed at another run's checkpoint is no substitute: it restores that run's step count,
+  optimizer, scheduler and data position, and resubmits its pending prefetch rounds, which hold the old dataset's
+  prompts.
+
 ## Multi-node
 
 Point `ray_address` at the cluster head ([Ray Cluster](../../infrastructure/ray.md#multi-node)) and give each

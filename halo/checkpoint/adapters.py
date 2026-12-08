@@ -178,6 +178,20 @@ def resume_adapter_dir(checkpoint_dir: str) -> str | None:
     return os.path.join(checkpoint_dir, RESUME_ADAPTER_DIR)
 
 
+def warm_start_adapter_dir(checkpoint_dir: str) -> str:
+    """The adapter directory ``init_adapter_from`` restores: a merged checkpoint's ``resume_adapter/``, else the
+    directory itself. Raises ``ValueError`` when it holds no adapter weight file; stat-only, for rank-0 probes."""
+    if not os.path.isdir(checkpoint_dir):
+        raise ValueError(f"init_adapter_from path does not exist or is not a directory: '{checkpoint_dir}'.")
+    adapter_dir = resume_adapter_dir(checkpoint_dir) or checkpoint_dir
+    if not has_adapter_weight_file(adapter_dir):
+        raise ValueError(
+            f"init_adapter_from: {adapter_dir} holds no adapter weight file, so the run would train from fresh "
+            f"adapters. Point it at a checkpoint-N directory of an adapter run (use_peft or expert LoRA)."
+        )
+    return adapter_dir
+
+
 def missing_resume_adapter_reason(checkpoint_dir: str) -> str:
     return (
         f"{checkpoint_dir} is marked to resume from its adapter ({RESUME_ADAPTER_MARKER_FILE}), but "

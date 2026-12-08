@@ -236,7 +236,7 @@ class EpisodeScoringMixin:
             completion=messages[first:],
             final_answer=self._final_answer(trajectory),
             reference=self._scoring_reference(trajectory),
-            tools=self.get_tools_schema() or None,
+            tools=self.tools_schema_for(trajectory.info.get(CONTEXT_KEY)) or None,
             facts=self._episode_facts(trajectory),
         )
 

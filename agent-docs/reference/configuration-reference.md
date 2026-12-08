@@ -709,6 +709,7 @@ The conversation-rendering and vision fields of [SFTScriptArguments](#sftscripta
 | `prompt_field` | `str` | `"prompt"` | Field with the prompt or question. |
 | `answer_field` | `str \| None` | `"answer"` | Field with the expected answer, carried into the row as `answer` when the column exists. Whether an answer is needed is the environment's `requires_answer`; a value other than the default must name a real column or startup raises. |
 | `context_fields` | `list[str] \| None` | `None` | Additional fields passed as context to the environment. |
+| `init_adapter_from` | `str \| None` | `None` | A `checkpoint-N` directory of an earlier adapter run. Its LoRA adapters, attention and expert, load before the train-begin weight push; the step count, optimizer, LR schedule, RNG, data position and pending prefetch rounds start fresh, so the dataset, `max_steps` and schedule may differ. Targets, rank and scaling must match the saved adapter. A `resume_from_checkpoint` that picks a checkpoint wins over it ([Warm start](../training-methods/async-grpo/setup.md#warm-start-from-another-runs-adapter)). |
 
 There is no `system_prompt`: the environment builds the rollout conversation from its own system prompt plus the dataset's user turn, so a config setting the key raises; set it with `environment_kwargs: {system_prompt: ...}` ([Async GRPO](../training-methods/async-grpo/README.md)). The ReAct presets (`react_math`, `react_search`) hardcode theirs and refuse the kwarg.
 

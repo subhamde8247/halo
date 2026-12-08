@@ -233,10 +233,12 @@ async def _request_turn(
     rollout: RolloutConfig,
     effort: EpisodeEffort,
     uses_tools: bool = True,
+    context: dict[str, Any] | None = None,
 ) -> TurnGeneration:
     """The tools are read per turn, after the reset: an MCP environment learns its tools only when the first reset
-    connects to the server. ``uses_tools`` false sends none."""
-    tools = (env.get_tools_schema() or None) if uses_tools else None
+    connects to the server. ``uses_tools`` false sends none; ``context`` is the row, for an environment whose tools
+    vary per row."""
+    tools = (env.tools_schema_for(context) or None) if uses_tools else None
     try:
         return await generate_turn(
             partial(_chat_turn, client, messages, tools, rollout, effort, extra_body),
@@ -280,7 +282,7 @@ async def run_episode(
         # One seed per request: engines key their noise on seed and position, so a seed shared by an episode's turns
         # would repeat noise wherever two turns sample the same positions.
         body = extra_body if seeds is None else {**extra_body, "seed": next(seeds)}
-        return await _request_turn(client, env, body, messages, turn, turn_effort, uses_tools)
+        return await _request_turn(client, env, body, messages, turn, turn_effort, uses_tools, context)
 
     played = await play_episode(
         env,

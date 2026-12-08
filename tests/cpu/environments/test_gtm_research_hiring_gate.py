@@ -95,6 +95,33 @@ def test_the_gate_leaves_other_rules_alone_and_refuses_unknown_values():
         grade("hiring_rank_tied", reply(1, 2, 3, 4, 5), GOLD, hiring_order_gate="strict")
 
 
+@pytest.mark.parametrize(("rule", "gold"), [("hiring_rank_tied", GOLD), ("hiring_rank_range_tied", RANGE_GOLD)])
+def test_a_lower_near_credit_admits_pairs_the_default_rejects(rule, gold):
+    # 1.5x high (count credit 0.415, or 1.5x the nearer range end under the range rule): under the default 0.5 no pair
+    # passes, under 0.25 every graded pair does.
+    guess = reply(150, 75, 37.5, 18, 9) if rule == "hiring_rank_tied" else reply(180, 90, 45, 21, 10.5)
+    default = near(rule, guess, gold)
+    explicit = grade(rule, guess, gold, hiring_order_gate="near", hiring_near_credit=0.5)
+    loose = grade(rule, guess, gold, hiring_order_gate="near", hiring_near_credit=0.25)
+    assert (default.score, default.breakdown) == (explicit.score, explicit.breakdown)
+    assert default.breakdown["order"]["gated"] == 0
+    assert loose.breakdown["order"]["gated"] == loose.breakdown["order"]["pairs"] > 0
+    assert loose.score == pytest.approx(default.score + 0.7, abs=1e-6)
+    # 3x high (count credit 0) stays out even at 0.25.
+    assert grade(rule, reply(300, 150, 75, 36, 18), gold, hiring_order_gate="near", hiring_near_credit=0.25).score == 0
+
+
+def test_near_credit_leaves_the_off_gate_alone_and_refuses_out_of_range_values():
+    guess = reply(150, 75, 37.5, 18, 9)
+    assert (
+        grade("hiring_rank_tied", guess, GOLD, hiring_near_credit=0.25).score
+        == grade("hiring_rank_tied", guess, GOLD).score
+    )
+    for bad in (0, -0.1, 1.01):
+        with pytest.raises(ValueError, match="hiring_near_credit"):
+            grade("hiring_rank_tied", guess, GOLD, hiring_order_gate="near", hiring_near_credit=bad)
+
+
 def _episode(env, gold, text):
     row = {"answer": json.dumps(gold), "family": "hiring_rank", "grading_rule": "hiring_rank_tied", "task_id": "T-1"}
     ids, _ = env.reset(["Rank these companies."], [row])
@@ -117,6 +144,23 @@ def test_environment_grades_with_its_gate_and_logs_the_parts(gate):
     metrics = env.rollout_metrics(trajectory)
     assert metrics["episode/hiring_order"] == (0.0 if gate == "near" else 1.0)
     assert metrics["episode/hiring_count_credit"] == pytest.approx(hiring["count_credit_mean"])
+
+
+def test_environment_passes_its_near_credit_to_the_grader():
+    snapshot = str(REPO_ROOT / "tests/common/gtm_research_snapshot")
+    guess = reply(150, 75, 37.5, 18, 9)
+    default = _episode(GtmResearchEnvironment(snapshot_dir=snapshot, max_turns=8, hiring_order_gate="near"), GOLD,
+                       json.dumps(guess))  # fmt: skip
+    env = GtmResearchEnvironment(snapshot_dir=snapshot, max_turns=8, hiring_order_gate="near", hiring_near_credit=0.25)
+    loose = _episode(env, GOLD, json.dumps(guess))
+    assert default.info[GRADE_KEY]["hiring"]["gated"] == 0
+    assert loose.info[GRADE_KEY]["hiring"]["gated"] == 10
+    assert loose.total_reward == pytest.approx(
+        grade("hiring_rank_tied", guess, GOLD, hiring_order_gate="near", hiring_near_credit=0.25).score
+    )
+    for bad in (0, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="hiring_near_credit"):
+            GtmResearchEnvironment(snapshot_dir=snapshot, hiring_near_credit=bad)
 
 
 def test_environment_refuses_an_unknown_gate():

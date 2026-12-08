@@ -213,6 +213,21 @@ def test_hiring_pays_counts_the_job_board_backs_then_closeness():
     assert on("hiring_rank_tied", ranking(40, 20, 10, 5, 2), HIRING_GOLD, EpisodeEvidence()).score == 0.0
 
 
+def test_hiring_near_credit_loosens_the_evidence_gate_too():
+    ev = hiring_evidence()
+    # Backed and 1.5x low on every company: count credit 0.415, under the default 0.5 gate and over 0.25.
+    low = ranking(*(g / 1.5 for g in (40, 20, 10, 5, 2)))
+    default = on("hiring_rank_tied", low, HIRING_GOLD, ev)
+    loose = grade("hiring_rank_tied", low, HIRING_GOLD, evidence_credit="on", evidence=ev, hiring_near_credit=0.25)
+    assert [c["backed"] for c in loose.breakdown["counts"]] == [True] * 5
+    assert (default.breakdown["order"]["gated"], loose.breakdown["order"]["gated"]) == (0, 10)
+    assert loose.score == pytest.approx(default.score + 0.7, abs=1e-6)
+    # Unbacked counts still earn no order credit at 0.25.
+    bare = grade("hiring_rank_tied", low, HIRING_GOLD, evidence_credit="on", evidence=EpisodeEvidence(),
+                 hiring_near_credit=0.25)  # fmt: skip
+    assert bare.score == 0.0
+
+
 def test_hiring_reads_job_board_results_cut_short():
     assert on("hiring_rank_tied", ranking(40, 20, 10, 5, 2), HIRING_GOLD, hiring_evidence(cut=True)).score == 1.0
 

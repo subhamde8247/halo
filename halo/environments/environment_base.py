@@ -179,6 +179,11 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         """Passed to the rollout engine as ``tools=``; overridden by the tool-use envs."""
         return None
 
+    def tools_schema_for(self, context: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+        """The schema an episode of the row ``context`` is shown: :meth:`get_tools_schema` unless an environment varies
+        its tools per row. Rollout requests, the trainer's re-render and scoring samples all read this."""
+        return self.get_tools_schema()
+
     @property
     def turn_limit(self) -> int:
         """The most assistant turns one episode may take: ``max_turns``, plus any turns an environment grants past it."""

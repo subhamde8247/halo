@@ -11,6 +11,7 @@ import torch
 from halo.data.chat_render import resolve_template_conversation
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import (
+    CONTEXT_KEY,
     CONTEXT_OVERFLOW_KEY,
     EPISODE_INVALID_KEY,
     EPISODE_INVALID_REASON_KEY,
@@ -31,6 +32,8 @@ logger = logging.getLogger(__name__)
 # Untrainable turns (``Message.untrainable``) that became no negative-only row, over all of them.
 UNTRAINABLE_TURNS_ROWLESS_FRAC_KEY = "sampling/untrainable_turns_rowless_frac"
 SAMPLED_IDS_MISSING_WARNING = "sampled_ids_missing"
+# _render_messages_to_ids' default: the environment's own tool schema.
+_ENV_TOOLS = object()
 
 
 # Engine MoE routing for one turn: decoded mask + the prompt-token count it is aligned on.
@@ -173,6 +176,7 @@ class TrajectoryTokenizeMixin:
             return single_trajectory_row(self._tokenize_trajectory(result))
 
         template_kwargs = self._template_kwargs(traj)
+        tools = self._episode_tools_kwargs(traj)
         rows: list[TurnRow] = []
         for idx, m in enumerate(messages):
             # A zero-token turn has nothing to train: its render would weight scaffolding the engine never emitted.
@@ -185,7 +189,7 @@ class TrajectoryTokenizeMixin:
                 # A template that rejects this prefix fails on one rank only: the episode is dropped, never raised.
                 try:
                     prompt_ids = self._render_messages_to_ids(
-                        self._rollout_env.observation_view(messages[:idx]), True, template_kwargs
+                        self._rollout_env.observation_view(messages[:idx]), True, template_kwargs, **tools
                     )
                 except Exception as e:
                     if m.untrainable:  # its row only ever adds a penalty; losing it costs no other turn
@@ -241,9 +245,12 @@ class TrajectoryTokenizeMixin:
         if first_assistant_idx is None:
             return self._masked_trajectory_tensors()
         template_kwargs = self._template_kwargs(result.trajectory)
+        tools = self._episode_tools_kwargs(result.trajectory)
 
         def _render(msgs: Sequence, add_generation_prompt: bool, include_thinking: bool) -> list[int]:
-            return self._render_messages_to_ids(msgs, add_generation_prompt, template_kwargs, include_thinking)
+            return self._render_messages_to_ids(
+                msgs, add_generation_prompt, template_kwargs, include_thinking, **tools
+            )
 
         try:
             spans = locate_assistant_spans(_render, messages, first_assistant_idx)
@@ -287,21 +294,30 @@ class TrajectoryTokenizeMixin:
     def _template_kwargs(self, trajectory) -> dict:
         return rollout_template_kwargs(self.async_config.rollout_chat_template_kwargs, trajectory.reasoning_effort)
 
+    def _episode_tools_kwargs(self, trajectory) -> dict[str, list[dict] | None]:
+        """``{"tools": schema}`` when the environment shows this episode a schema other than its own (``tools_schema_for``
+        of the row), else ``{}``, so a render takes the environment's schema as before."""
+        if self._rollout_env.TOOLS_ARRIVE_ON_RESET or trajectory is None:
+            return {}
+        own = self._tools_schema
+        episode = self._rollout_env.tools_schema_for(trajectory.info.get(CONTEXT_KEY))
+        return {} if episode == own else {"tools": episode}
+
     def _render_messages_to_ids(
         self,
         msgs: Sequence,
         add_generation_prompt: bool,
         template_kwargs: dict,
         include_thinking: bool = True,
+        tools: list[dict] | None | object = _ENV_TOOLS,
     ) -> list[int]:
         """``include_thinking=False`` emits no reasoning, the probe for a template that hides prior-turn CoT. A stored
         call's wire-form arguments reach a template that renders the mapping parsed, as the engine hands them over."""
         conversation = [m.to_dict(include_thinking=include_thinking) for m in msgs]
+        schema = self._tools_schema if tools is _ENV_TOOLS else tools
         text = self.processing_class.apply_chat_template(
-            resolve_template_conversation(
-                self.processing_class, conversation, with_tools=self._tools_schema is not None
-            ),
-            tools=self._tools_schema,
+            resolve_template_conversation(self.processing_class, conversation, with_tools=schema is not None),
+            tools=schema,
             tokenize=False,
             add_generation_prompt=add_generation_prompt,
             **template_kwargs,

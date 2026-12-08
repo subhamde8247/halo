@@ -12,9 +12,13 @@ splits, and with ``--variant_train`` and ``--variant_test`` a second task set as
 ``--gtm_bench <checkout>`` reads the task sets ``examples/grpo/environmental/gtm-research/task_set.env`` names:
 ``data/tasks_<set>_{train,eval}.csv``, ``data/tasks_<set>_heldout_people_count.csv`` and the ext set's train and eval
 files as the variant, pushed under the ext set's name; it stops, naming them, when any is missing.
+``--arm_dir <dir>`` (with ``--gtm_bench``) also writes an arm config, ``--arm_config``: its train split is
+``<dir>/schedule.csv`` in file order, a task listed once per slot it fills, and its test split ``<dir>/eval.csv``; each
+row is found by its ``train_set`` column in ``data/tasks_<train_set>_train.csv`` (``_eval.csv`` for the test split) and
+carries the list's ``job_board_function_filter`` column, as ``<arm_config>_train.jsonl`` and ``<arm_config>_test.jsonl``.
 ``--push_to_hub <repo>`` uploads the splits as the default config, the overfit file as config ``overfit<N>`` or
-``--overfit_config`` (split ``train``), the held-out file as config ``heldout`` (split ``test``) and the variant as
-config ``<variant_config>`` (splits ``train`` and ``test``).
+``--overfit_config`` (split ``train``), the held-out file as config ``heldout`` (split ``test``), the variant as
+config ``<variant_config>`` (splits ``train`` and ``test``) and the arm as config ``<arm_config>`` (the same).
 
     python scripts/before_training/build_gtm_research_dataset.py \\
         --gtm_bench <gtm_bench checkout> --output_dir <outside the repo>/gtm-research-rl --overfit_tasks 32
@@ -29,6 +33,7 @@ from pathlib import Path
 from datasets import Dataset, DatasetDict
 
 from halo.environments.tasks.gtm_research.task_rows import (
+    JOB_BOARD_FUNCTION_FILTER_COLUMN,
     TASK_SET_FILE,
     TaskRow,
     read_task_rows,
@@ -67,6 +72,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--overfit_config", default=None, help="Config name of the overfit file (default: overfit<number of tasks>)"
     )
+    parser.add_argument(
+        "--arm_dir",
+        default=None,
+        help="Directory with schedule.csv (train, in order) and eval.csv (test), each with task_id, train_set and "
+        "job_board_function_filter; needs --gtm_bench",
+    )
+    parser.add_argument("--arm_config", default="main_arm", help="Config name of the arm (default: main_arm)")
     parser.add_argument("--push_to_hub", default=None, help="Dataset repo to upload to (private)")
     args = parser.parse_args()
     task_set = read_task_set()
@@ -86,6 +98,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--variant_train and --variant_test go together")
     if args.overfit_task_ids and args.overfit_tasks:
         parser.error("--overfit_tasks and --overfit_task_ids exclude each other")
+    if args.arm_dir and not args.gtm_bench:
+        parser.error("--arm_dir reads the task files under --gtm_bench")
     # A train_set column in the id file is checked against the set each task was found in.
     args.train_set_names = {"train": task_set.name, "variant_train": task_set.ext_name} if args.gtm_bench else {}
     return args
@@ -141,6 +155,29 @@ def read_id_file(path: str) -> list[dict[str, str]]:
     return entries
 
 
+def arm_rows(entries: list[dict[str, str]], gtm_bench: str, split: str) -> list[dict[str, str]]:
+    """The training row of each entry, in order, with its ``job_board_function_filter``: the task is read from
+    ``data/tasks_<train_set>_<split>.csv``. Refuses an entry whose task is not there."""
+    data = Path(gtm_bench) / "data"
+    by_set: dict[str, dict[str, TaskRow]] = {}
+    out = []
+    for entry in entries:
+        train_set = (entry.get("train_set") or "").strip()
+        if train_set not in by_set:
+            path = data / f"tasks_{train_set}_{split}.csv"
+            if not path.is_file():
+                raise SystemExit(f"arm task {entry.get('task_id')!r}: no {path}")
+            by_set[train_set] = {row.task_id: row for row in read_task_rows(str(path))}
+        row = by_set[train_set].get((entry.get("task_id") or "").strip())
+        if row is None:
+            raise SystemExit(f"arm task {entry.get('task_id')!r} is not in tasks_{train_set}_{split}.csv")
+        flag = (entry.get(JOB_BOARD_FUNCTION_FILTER_COLUMN) or "").strip().lower()
+        if flag not in ("true", "false", ""):
+            raise SystemExit(f"arm task {row.task_id}: job_board_function_filter must be true, false or empty")
+        out.append({**training_row(row), JOB_BOARD_FUNCTION_FILTER_COLUMN: flag})
+    return out
+
+
 def refuse_shared_ids(splits: dict[str, list[TaskRow]]) -> None:
     seen: dict[str, str] = {}
     for name, rows in splits.items():
@@ -188,9 +225,24 @@ def main() -> None:
         write_jsonl(out / "heldout.jsonl", heldout)
     for split, rows in variant.items():
         write_jsonl(out / f"{args.variant_config}_{split}.jsonl", rows)
+    arm: dict[str, list[dict[str, str]]] = {}
+    if args.arm_dir:
+        arm = {
+            "train": arm_rows(read_id_file(str(Path(args.arm_dir) / "schedule.csv")), args.gtm_bench, "train"),
+            "test": arm_rows(read_id_file(str(Path(args.arm_dir) / "eval.csv")), args.gtm_bench, "eval"),
+        }
+        shared = {r["task_id"] for r in arm["train"]} & {r["task_id"] for r in arm["test"]}
+        if shared:
+            raise SystemExit(f"arm tasks in both splits: {', '.join(sorted(shared))}")
+        for split, rows in arm.items():
+            with (out / f"{args.arm_config}_{split}.jsonl").open("w", encoding="utf-8") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     summary = f"train {len(train)}, test {len(test)}, {overfit_config} {len(overfit)}, heldout {len(heldout)}"
     if variant:
         summary += f", {args.variant_config} train {len(variant['train'])}, test {len(variant['test'])}"
+    if arm:
+        summary += f", {args.arm_config} train {len(arm['train'])}, test {len(arm['test'])}"
     print(f"{summary} rows -> {out}")
     if args.push_to_hub:
         DatasetDict(train=dataset(train), test=dataset(test)).push_to_hub(args.push_to_hub, private=True)
@@ -201,6 +253,10 @@ def main() -> None:
         if variant:
             DatasetDict(train=dataset(variant["train"]), test=dataset(variant["test"])).push_to_hub(
                 args.push_to_hub, config_name=args.variant_config, private=True
+            )
+        if arm:
+            DatasetDict(train=Dataset.from_list(arm["train"]), test=Dataset.from_list(arm["test"])).push_to_hub(
+                args.push_to_hub, config_name=args.arm_config, private=True
             )
 
 

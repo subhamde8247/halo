@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from halo.environments.tasks.gtm_research import frozen_boards
+from halo.environments.tasks.gtm_research import frozen_boards, job_functions
 from halo.environments.tasks.gtm_research import job_board_parsing as parsing
 from halo.environments.tasks.gtm_research.disk_cache import DiskCache
 from halo.environments.tasks.gtm_research.job_board_search import BOARD_CACHE
@@ -467,9 +467,12 @@ def search_job_board_v2(
     args: dict[str, Any],
     call: Callable[[dict[str, Any]], dict[str, Any]],
     board_jobs: Callable[[dict[str, Any]], dict[str, Any] | None],
+    function_filter: bool = False,
 ) -> dict[str, Any]:
     """search_job_board under tool_view v2. `call` runs the v1 tool (snapshot, frozen and live layers) on v1
-    arguments; `board_jobs` gives a v1 result's whole job list when one is at hand."""
+    arguments; `board_jobs` gives a v1 result's whole job list when one is at hand. With `function_filter`, a
+    `function` argument keeps only jobs whose title job_functions' rule puts in that function, after location and
+    posted_after and before the keyword; without it `function` is ignored and the result is as before."""
     notes: list[str] = []
     head = {
         "company": " ".join(str(args.get("company") or "").split()) or None,
@@ -479,6 +482,16 @@ def search_job_board_v2(
         posted_after, note = read_posted_after(args.get("posted_after"))
     except PostedAfterError as exc:
         return {**head, "error": str(exc)}
+    function = None
+    function_part: dict[str, Any] = {}
+    if function_filter and args.get("function") not in (None, ""):
+        function = job_functions.read_function(args.get("function"))
+        if function is None:
+            return {
+                **head,
+                "error": f"function '{str(args.get('function'))[:40]}' is not one of "
+                f"{', '.join(job_functions.JOB_FUNCTIONS)}",
+            }
     notes += [note] if note else []
     page_size, note = read_page_size(args.get("page_size"))
     notes += [note] if note else []
@@ -498,6 +511,13 @@ def search_job_board_v2(
     if source is not None:
         today = source["today"]
         kept, undated, uncertain = filter_jobs(source["jobs"], workday, first.get("location"), cutoff, today)
+        if function is not None:
+            kept = [j for j in kept if job_functions.title_in_function(function, j.get("title"))]
+            function_part = {
+                "function": function,
+                "matched_function": len(kept),
+                "function_rule": job_functions.function_rule(function),
+            }
         body = search_jobs(kept, keyword, match, page, page_size, workday)
         notes += body.pop("_notes")
         if undated and cutoff is not None:
@@ -514,6 +534,16 @@ def search_job_board_v2(
         body, more_notes = _recorded_view(first, v1_args, call, keyword, match, page, page_size)
         notes += more_notes
         matched_any = body["matched_any"]
+        if function is not None:
+            function_part = {
+                "function": function,
+                "matched_function": None,
+                "function_rule": job_functions.function_rule(function),
+            }
+            notes.append(
+                "function was not applied: this board's whole job list is not at hand, so matched_function is null "
+                "and the counts and jobs are unfiltered"
+            )
     if cutoff is not None and matched_any == 0 and (today - cutoff) < timedelta(days=SHORT_WINDOW_DAYS):
         notes.append(POSTED_AFTER_NOTE)
     out = {k: v for k, v in first.items() if k not in _V1_BODY_KEYS}
@@ -522,6 +552,7 @@ def search_job_board_v2(
             "keyword_matched_on": first.get("keyword_matched_on"),
             "match": match,
             "total_jobs": first.get("total_jobs"),
+            **function_part,
             **body,
             "note": "; ".join(notes) or None,
             "cached": first.get("cached"),

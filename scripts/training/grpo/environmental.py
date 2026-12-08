@@ -585,6 +585,7 @@ def main():
         async_config=async_config,
         environment_config=env_config,
         save_completions=args.save_completions,
+        init_adapter_from=args.init_adapter_from,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor

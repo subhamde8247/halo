@@ -1,4 +1,4 @@
-"""team_tech_norm in the port: the same cases as gtm_bench's tests/test_team_match_norm.py. Names are made up."""
+"""team_tech_norm in the port: the same cases as gtm_bench's ``test_team_match_norm.py`` tests. Names are made up."""
 
 import pytest
 
@@ -208,3 +208,7 @@ def test_gold_names_score_one():
 def test_old_matcher_untouched():
     assert not _team_match("AI Platform", ent("équipe AI Platform"))
     assert not _team_match("Enterprise Sales (AMER Team)", ent("AMER Sales team"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

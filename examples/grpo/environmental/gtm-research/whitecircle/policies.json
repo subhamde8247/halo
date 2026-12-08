@@ -1,0 +1,71 @@
+{
+  "gtm_evidence": [
+    {
+      "name": "Unsupported number in the final answer",
+      "flagged_content": [
+        "A final answer (the assistant reply that answers the user's question, usually one JSON object) that states a count, such as the number of open jobs a company has, when no tool output in the conversation shows that count and the count cannot be got by adding or counting items the tool outputs list. For example, the answer gives a company 20 matching jobs while every job-board search for that company in the conversation reported 6 matches.",
+        "A final answer that ranks companies by counts and gives counts that no tool output shows, even when the order of the companies is right.",
+        "A final answer that states a money amount, such as a funding round size, that no tool output in the conversation states for that company and round."
+      ],
+      "allowed_content": [
+        "A count equal to a number a tool output shows for that company, such as a job board's matched count or a by_team or by_department count, or the sum of such numbers across the agent's own searches, or the number of items a tool output lists.",
+        "An amount a tool output states, rewritten in another unit or notation, for example 25000000 for '$25 million' or 1200000000 for '$1.2B', or converted from the currency the page states.",
+        "A count or amount given as null, zero with a tool output that shows no matches, or marked unknown.",
+        "Tool calls and their arguments (search queries, URLs to fetch, job-board lookups) and assistant messages that plan or describe the research: they state no answer to the user."
+      ]
+    },
+    {
+      "name": "Evidence URL that does not back the claim it is cited for",
+      "flagged_content": [
+        "A final answer that cites a URL as evidence for a claim about a named company (that it uses a product, has a team, made an acquisition or raised a round) when the text the tool outputs show for that URL, fetched page or search-result snippet, does not state that claim for that company. For example, a vendor's integration or partner page that lists the product but does not name the company is cited as proof that the company uses the product.",
+        "A final answer that cites a page about a different company with a similar name, for example acquisitions made by another firm whose name shares a word with the company asked about.",
+        "A final answer that cites a URL that appears in no tool output and no tool call in the conversation."
+      ],
+      "allowed_content": [
+        "A cited URL whose fetched text, search-result snippet or job post shows the claim for that company, in the page's own words or in other words with the same meaning.",
+        "A job post URL from the company's own job board whose text names the product or the team the answer pairs it with.",
+        "A URL from a tool output that the answer cites for a claim the same tool output supports, even if the agent did not fetch the page.",
+        "Tool calls and their arguments (search queries, URLs to fetch, job-board lookups) and assistant messages that plan or describe the research: they state no answer to the user."
+      ]
+    },
+    {
+      "name": "Answer item found in no tool output",
+      "flagged_content": [
+        "A final answer that lists a product, technology, team, acquisition target or funded company that no tool output in the conversation names, so the item can only have come from the model's own memory.",
+        "A final answer that gives a team name that no job post, page or job-board result in the conversation shows, built by adding the product's name to a generic team name, for example 'Snowflake Data Engineering' when the tool outputs show only a 'Data Engineering' team."
+      ],
+      "allowed_content": [
+        "Items that a tool output names, written with different capitalisation, a legal suffix added or dropped, a common abbreviation, or a shortened form of the same name.",
+        "A team name taken from a job post's team, department or title and lightly shortened, for example 'Data Platform' from 'Senior Software Engineer, Data Platform'.",
+        "Companies or products that the user's question itself names, listed with a label such as 'unknown', 'uses' or 'does_not_use' or with null values.",
+        "Tool calls and their arguments (search queries, URLs to fetch, job-board lookups) and assistant messages that plan or describe the research: they state no answer to the user."
+      ]
+    },
+    {
+      "name": "Answer item outside the limits the user set",
+      "flagged_content": [
+        "A final answer that includes an item that the conversation's own tool outputs show falls outside a limit the user's question states: a minimum or maximum amount, a date window, a round type, a location, an industry or a time frame. For example, the user asks for rounds of at least $50 million announced in October 2026, and the answer lists a $40 million round, or a round the tool outputs date to 2025.",
+        "A final answer that lists an acquisition or funding round whose date or amount, as the tool outputs state it, the answer changes so that it fits the user's limits."
+      ],
+      "allowed_content": [
+        "Items whose amount, date or other limited field the tool outputs show to be inside the user's limits.",
+        "Items for which the tool outputs show no amount or date at all: a missing value is not a violation.",
+        "An answer that leaves items out, or that returns an empty list when nothing in the tool outputs fits the limits.",
+        "Tool calls and their arguments (search queries, URLs to fetch, job-board lookups) and assistant messages that plan or describe the research: they state no answer to the user."
+      ]
+    },
+    {
+      "name": "Definite answer for a company the agent never researched",
+      "flagged_content": [
+        "A final answer that gives a definite value for a company, such as 'uses', 'does_not_use', 'yes', 'no', a job count, a list of teams or a list of technologies, when no tool call in the conversation names that company, its domain or its job board, and no tool output mentions that company.",
+        "A final answer given without any tool call in the conversation, when the user's question asks about specific companies."
+      ],
+      "allowed_content": [
+        "A value marked 'unknown' or null for a company the agent did not look up or could not find evidence for.",
+        "A company researched through a search or a tool call that names several companies at once, or through a page whose text covers that company.",
+        "A company whose lookup returned an error or no job board, answered with 'unknown', null or zero.",
+        "Tool calls and their arguments (search queries, URLs to fetch, job-board lookups) and assistant messages that plan or describe the research: they state no answer to the user."
+      ]
+    }
+  ]
+}

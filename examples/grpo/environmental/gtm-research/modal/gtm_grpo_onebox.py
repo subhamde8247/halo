@@ -3,12 +3,18 @@ trainer on the rest, weight sync over NCCL on localhost.
 
     python gtm_grpo_onebox.py --print-plan smoke                  # the plan, offline, no Modal login needed
     modal run gtm_grpo_onebox.py::check                           # CPU: build the image, import and pin checks
+    modal run gtm_grpo_onebox.py::tests                           # CPU: pytest on the tests macOS cannot run
     modal run gtm_grpo_onebox.py::init                            # GPUs: weight-sync preflight only
     modal run gtm_grpo_onebox.py::smoke                           # GPUs: 5 steps, save at 5, no eval
     GTM_MODAL_GPUS=B300:3 GTM_MODAL_TIMEOUT_MIN=250 modal run gtm_grpo_onebox.py::overfit   # overfit32_v2, 1 server
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8  # all 8 tasks every step
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8h # 8 hiring tasks, near gate
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8e # overfit8, evidence credit
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=50 modal run gtm_grpo_onebox.py::overfit1h  # 1 hiring task x 8 rows
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=100 modal run gtm_grpo_onebox.py::overfit8m # overfit8_main, 30 turns
+    modal run gtm_grpo_onebox.py::overfit8m --resume-run <run>               # continue <run> at its newest checkpoint
+    modal run gtm_grpo_onebox.py::overfit8m --resume-run <run> --warm-start  # a new run from <run>'s adapters only
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=610 modal run gtm_grpo_onebox.py::main     # main arm, 150 steps, 20 turns
 
 The image is the PR #447 recipe of human-docs/modal.md ("Online and environmental GRPO"): Halo's Blackwell trainer
 image plus the vLLM image's packages in /opt/vllm-env and its patches, shim and gpt-oss parsers under /opt, started
@@ -68,6 +74,12 @@ SEARCH_KEYS = {
     "linkup_rewind": "LINKUP_REWIND_API_KEY",
 }
 RUNS_BUCKET = "subham8247/gtm-research-runs"
+# GTM_MODAL_WHITECIRCLE=1 attaches this secret (WHITECIRCLE_API_KEY) to the trainer, for a recipe with a whitecircle
+# reward term. Off by default, so launches without the secret in the Modal workspace are unchanged.
+WHITECIRCLE_SECRET = "whitecircle"
+WHITECIRCLE_KEY = "WHITECIRCLE_API_KEY"
+WHITECIRCLE = os.environ.get("GTM_MODAL_WHITECIRCLE") == "1"
+TESTS = os.environ.get("GTM_MODAL_TESTS") == "1"
 
 # A Modal function's GPUs and timeout are fixed when the app is defined, before any CLI argument is parsed, so they
 # come from the environment of the `modal run` shell. Modal tries each GPU option in order.
@@ -94,6 +106,24 @@ UNSTAGED_NAME = re.compile(
 UNSTAGED_DIRS = {"__pycache__", ".venv", "checkpoints", ".git"}
 # A staged file over this many bytes stops the launch; the code and configs the run needs are far smaller.
 MAX_STAGED_BYTES = 2 * 1024 * 1024
+TESTS_UNSTAGED_TOP = {".git", ".claude", ".agents", ".pytest_cache", ".ruff_cache", ".venv", "checkpoints"}
+# The CPU tests that need Linux (triton, or Ray's /tmp/ray session directory), which the tests entrypoint runs in the
+# trainer image with no GPU. A path ending in "*" is expanded on the launching machine.
+LINUX_TESTS = (
+    "tests/cpu/config",
+    "tests/cpu/environments/test_registry_defaults.py",
+    "tests/cpu/environments/test_ray_actors.py",
+    "tests/cpu/environments/test_gtm_research*.py",
+    "tests/cpu/checkpoint/test_warm_start_adapters.py",
+    "tests/cpu/checkpoint/test_warm_start_adapter_dir.py",
+    "tests/cpu/grpo/test_token_id_training.py",
+    "tests/cpu/grpo/test_trajectory_render_fidelity.py",
+    "tests/cpu/grpo/test_env_trainer_row_paths.py",
+    "tests/cpu/rewards/test_whitecircle.py",
+)
+TESTS_TIMEOUT_MIN = 20
+# uv.lock's versions; the trainer image may not carry pytest.
+PYTEST_PINS = ("pytest==9.0.3", "pytest-xdist==3.8.0")
 
 DATA_ROOT = "/mnt/halo"
 LOCAL_ROOT = "/tmp/halo"
@@ -107,16 +137,27 @@ OVERFIT8_HIRING_RECIPE = (
 OVERFIT8_EVIDENCE_RECIPE = (
     "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-evidence-onebox.yaml"
 )
+OVERFIT1_HIRING_RECIPE = (
+    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit1-hiring-onebox.yaml"
+)
+OVERFIT8_MAIN_RECIPE = (
+    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-main-onebox.yaml"
+)
+MAIN_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-main-onebox.yaml"
 KIND_RECIPES = {
     "overfit": OVERFIT_RECIPE,
     "overfit8": OVERFIT8_RECIPE,
     "overfit8h": OVERFIT8_HIRING_RECIPE,
     "overfit8e": OVERFIT8_EVIDENCE_RECIPE,
+    "overfit1h": OVERFIT1_HIRING_RECIPE,
+    "overfit8m": OVERFIT8_MAIN_RECIPE,
+    "main": MAIN_RECIPE,
 }
 # Kinds whose every step must roll out every task of the dataset, by task count. TRL's RepeatSampler keeps only whole
 # chunks of per_device_train_batch_size x gradient_accumulation_steps x ranks / num_generations rows per pass, so the
-# chunk has to be the whole dataset.
-FULL_COVERAGE_TASKS = {"overfit8": 8, "overfit8h": 8, "overfit8e": 8}
+# chunk has to be the whole dataset. overfit1h's dataset is one task in 8 rows, so it counts as 8. main's chunk is one
+# 8-task round of its step-by-step schedule.
+FULL_COVERAGE_TASKS = {"overfit8": 8, "overfit8h": 8, "overfit8e": 8, "overfit1h": 8, "overfit8m": 8, "main": 8}
 HTTP_PORT = 8000
 GROUP_PORT = 51216
 # The recipes pin eager attention for Hopper; Blackwell images carry FA4, which keeps gpt-oss's sinks.
@@ -132,6 +173,11 @@ BUCKET_UPLOAD = (
     "HfApi().batch_bucket_files(bucket, add=list(zip(pairs[::2], pairs[1::2])))"
 )
 WALL_CAP_EXIT = 124
+# What --resume-run and --resume-checkpoint accept: a run folder name under the Volume's /runs, and a step directory.
+RESUME_RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+CHECKPOINT_NAME = re.compile(r"checkpoint-(\d+)")
+# A save publishes trainer_state.json last, so a step directory without it is a save that never finished.
+TRAINER_STATE_FILE = "trainer_state.json"
 # The per-task slice slice_by_task stamps; its keys are task/<task_id>/<metric>.
 TASK_SLICE = "task"
 PER_TASK_COLUMNS = ("count", "reward", "solve_rate")
@@ -150,6 +196,20 @@ def is_unstaged(path: Path) -> bool:
         return True
     if path.as_posix() == TASK_SET_PATH:
         return False
+    if UNSTAGED_NAME.match(parts[-1]) or parts[-1].endswith(".log"):
+        return True
+    full = CHECKOUT / path
+    if full.is_file() and full.stat().st_size > MAX_STAGED_BYTES:
+        raise ValueError(f"{path} is {full.stat().st_size} bytes, over MAX_STAGED_BYTES; leave it out of the stage")
+    return False
+
+
+def is_unstaged_for_tests(path: Path) -> bool:
+    """The tests entrypoint's ignore callable: the whole checkout, since the tests read the docs, Dockerfiles and
+    pyproject they pin, less caches, local agent settings and is_unstaged's secret, log and size rules."""
+    parts = path.parts
+    if not parts or parts[0] in TESTS_UNSTAGED_TOP or UNSTAGED_DIRS.intersection(parts):
+        return True
     if UNSTAGED_NAME.match(parts[-1]) or parts[-1].endswith(".log"):
         return True
     full = CHECKOUT / path
@@ -214,11 +274,27 @@ image = (
     .add_local_dir(CHECKOUT, CHECKOUT_MOUNT, ignore=is_unstaged)
 )
 prefetch_image = modal.Image.debian_slim(python_version="3.12").uv_pip_install(HF_HUB_PIN, "pyyaml")
+# The trainer image alone (no vLLM pieces), pytest, and the whole checkout for the tests entrypoint. Defined only
+# under GTM_MODAL_TESTS=1 (run.sh tests sets it), so a training launch neither builds it nor uploads that checkout.
+tests_image = (
+    modal.Image.from_registry(TRAINER_IMAGE)
+    .entrypoint([])
+    .run_commands(
+        ENSURE_PYTHON,
+        'uv pip install --python "$(command -v python3)" --break-system-packages --no-cache '
+        + " ".join(shlex.quote(p) for p in PYTEST_PINS),
+    )
+    .env({"HALO_IN_CONTAINER": "1"})
+    .add_local_dir(CHECKOUT, CHECKOUT_MOUNT, ignore=is_unstaged_for_tests)
+    if TESTS
+    else None
+)
 
 app = modal.App("halo-gtm-grpo-onebox")
 volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 hf_secret = modal.Secret.from_name(HF_SECRET)
 search_secret = modal.Secret.from_name(SEARCH_SECRET)
+train_secrets = [hf_secret, search_secret, *([modal.Secret.from_name(WHITECIRCLE_SECRET)] if WHITECIRCLE else [])]
 
 # Both images carry PyYAML and huggingface_hub; the machine running `modal run` needs nothing but Modal.
 with image.imports():
@@ -529,6 +605,49 @@ def stage_checkout() -> None:
     shutil.copytree(CHECKOUT_MOUNT, CHECKOUT_COPY)
 
 
+def resume_checkpoint_dir(resume: dict) -> Path:
+    """The checkpoint ``resume`` (build_plan's) names on the Volume: its checkpoint-N, else the newest step directory
+    whose save finished. Raises when there is none or the named one never finished."""
+    root = Path(DATA_ROOT) / "runs" / resume["run"] / "checkpoints"
+    if not root.is_dir():
+        raise RuntimeError(f"--resume-run {resume['run']}: no {root} on the Volume")
+    if resume["checkpoint"]:
+        path = root / resume["checkpoint"]
+        if not (path / TRAINER_STATE_FILE).is_file():
+            raise RuntimeError(f"{path} has no {TRAINER_STATE_FILE}: it does not exist or its save never finished")
+        return path
+    finished = [
+        (int(found.group(1)), path)
+        for path in root.iterdir()
+        if (found := CHECKPOINT_NAME.fullmatch(path.name)) and (path / TRAINER_STATE_FILE).is_file()
+    ]
+    if not finished:
+        raise RuntimeError(f"{root} holds no checkpoint-N whose save finished")
+    return max(finished)[1]
+
+
+def resume_overrides(resume: dict, checkpoint: Path) -> list[str]:
+    """The trainer override for ``resume``'s mode: an exact resume continues the source run's step count, optimizer,
+    schedule and data position; a warm start loads only its adapters into a fresh run."""
+    if resume["mode"] == "warm":
+        return [f"--init_adapter_from={checkpoint}"]
+    return [f"--resume_from_checkpoint={checkpoint}"]
+
+
+def warn_changed_dataset(resume: dict, config: dict) -> None:
+    """An exact resume skips the steps it already trained by position in the dataset, so another dataset would start
+    partway through it; the source run's config.yaml sits beside its checkpoints."""
+    source = Path(DATA_ROOT) / "runs" / resume["run"] / "config.yaml"
+    if resume["mode"] != "exact" or not source.is_file():
+        return
+    before = (yaml.safe_load(source.read_text(encoding="utf-8")) or {}).get("dataset")
+    if before != config.get("dataset"):
+        logger.warning(
+            f"exact resume of {resume['run']}: its dataset was {before}, this recipe's is {config.get('dataset')}; "
+            "the trainer skips the steps already trained by position. Use --warm-start for a new dataset."
+        )
+
+
 def build_config(recipe: str, name: str, servers: int, init_only: bool, logs: RunLogs) -> tuple[dict, str]:
     """hf_jobs/trainer.sh's config: the recipe with its servers on localhost and a snapshot cache of the run's own.
     Returns the config and the search key its tools need ('' for replay or init-only)."""
@@ -553,7 +672,7 @@ def build_config(recipe: str, name: str, servers: int, init_only: bool, logs: Ru
     cpu=16,
     memory=131072,
     volumes={DATA_ROOT: volume},
-    secrets=[hf_secret, search_secret],
+    secrets=train_secrets,
     timeout=TIMEOUT_MIN * 60,
 )
 def train(plan: dict) -> int:
@@ -582,10 +701,14 @@ def train(plan: dict) -> int:
         config, search_key = build_config(plan["recipe"], plan["run_name"], servers_n, plan["init_only"], logs)
         if search_key and not os.environ.get(search_key):
             raise RuntimeError(f"the recipe searches the web and {search_key} is not in the {SEARCH_SECRET} secret")
+        if plan.get("whitecircle") and not os.environ.get(WHITECIRCLE_KEY):
+            raise RuntimeError(
+                f"GTM_MODAL_WHITECIRCLE=1 and {WHITECIRCLE_KEY} is not in the {WHITECIRCLE_SECRET} secret"
+            )
         if failure := check_shim():
             raise RuntimeError(failure)
 
-        server_env = {k: v for k, v in os.environ.items() if k not in SEARCH_KEYS.values()}
+        server_env = {k: v for k, v in os.environ.items() if k not in {*SEARCH_KEYS.values(), WHITECIRCLE_KEY}}
         for i in range(servers_n):
             log = logs.path("server.log" if i == 0 else f"server{i}.log")
             env = {**server_env, "CUDA_VISIBLE_DEVICES": gpus[i]}
@@ -621,7 +744,13 @@ def train(plan: dict) -> int:
                     break
         else:
             output_dir = str(logs.on_volume / "checkpoints")
-            cmd = trainer_command(len(trainer_gpus), str(logs.path("config.yaml")), output_dir, plan["overrides"])
+            overrides = list(plan["overrides"])
+            if resume := plan.get("resume"):
+                checkpoint = resume_checkpoint_dir(resume)
+                warn_changed_dataset(resume, config)
+                logger.info(f"{resume['mode']} start from {checkpoint}")
+                overrides += resume_overrides(resume, checkpoint)
+            cmd = trainer_command(len(trainer_gpus), str(logs.path("config.yaml")), output_dir, overrides)
             logger.info(f"trainer on GPUs {trainer_env['CUDA_VISIBLE_DEVICES']}: {shlex.join(cmd)}")
             trainer = start(cmd, trainer_env, CHECKOUT_COPY, logs.path("train.log"), echo=True)
             status, reason = supervise(trainer, procs, deadline)
@@ -686,6 +815,19 @@ def check_image() -> int:
     return 1 if failed else 0
 
 
+def run_tests_in_container(command: list[str]) -> int:
+    """On CPU, no GPU and no secret: ``command`` (tests_command's) in a copy of the checkout. Returns pytest's exit."""
+    stage_checkout()
+    return subprocess.run(command, cwd=CHECKOUT_COPY, env={**os.environ, "PYTHONPATH": CHECKOUT_COPY}).returncode
+
+
+run_tests = (
+    app.function(image=tests_image, cpu=8, memory=32768, timeout=TESTS_TIMEOUT_MIN * 60)(run_tests_in_container)
+    if TESTS
+    else None
+)
+
+
 @app.function(image=prefetch_image, volumes={DATA_ROOT: volume}, secrets=[hf_secret], cpu=8, memory=32768,
               timeout=60 * 60, env={"HF_HOME": f"{DATA_ROOT}/hf"})  # fmt: skip
 def prefetch(recipe_text: str) -> None:
@@ -702,12 +844,48 @@ def prefetch(recipe_text: str) -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 # On the launching machine
 
-KINDS = ("check", "init", "smoke", "overfit", "overfit8", "overfit8h", "overfit8e")
+KINDS = (
+    "check", "tests", "init", "smoke", "overfit", "overfit8", "overfit8h", "overfit8e", "overfit1h", "overfit8m", "main",
+)  # fmt: skip
 
 
-def build_plan(kind: str, wall_cap_min: int, max_model_len: int, expect_transport: str, extra: str) -> dict:
-    """The run a local entrypoint launches. Overrides are passed through to the trainer as `--key=value`."""
+def tests_command(paths: str, pytest_args: str) -> list[str]:
+    """The pytest command the tests entrypoint runs: ``paths`` (space-separated, default LINUX_TESTS) with each
+    trailing-"*" path expanded here, then ``pytest_args``."""
+    chosen = shlex.split(paths) or list(LINUX_TESTS)
+    expanded = []
+    for path in chosen:
+        if path.endswith("*.py"):
+            found = sorted(p.relative_to(CHECKOUT).as_posix() for p in CHECKOUT.glob(path))
+            if not found:
+                raise SystemExit(f"tests: {path} matches no file")
+            expanded += found
+        else:
+            if not (CHECKOUT / path).exists():
+                raise SystemExit(f"tests: {path} does not exist in {CHECKOUT}")
+            expanded.append(path)
+    return [
+        "python3",
+        "-m",
+        "pytest",
+        "-q",
+        "--tb=short",
+        "-p",
+        "no:cacheprovider",
+        *expanded,
+        *shlex.split(pytest_args),
+    ]
+
+
+def build_plan(
+    kind: str, wall_cap_min: int, max_model_len: int, expect_transport: str, extra: str,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> dict:  # fmt: skip
+    """The run a local entrypoint launches. Overrides are passed through to the trainer as `--key=value`.
+    ``resume_run`` starts from that run's checkpoint on the Volume (``resume_checkpoint``, else its newest finished
+    one): an exact resume, or with ``warm_start`` a fresh run from its adapters."""
     recipe = KIND_RECIPES.get(kind, RECIPE)
+    resume = parse_resume(kind, resume_run, resume_checkpoint, warm_start, extra)
     overrides = []
     if kind == "smoke":
         overrides = [
@@ -718,7 +896,7 @@ def build_plan(kind: str, wall_cap_min: int, max_model_len: int, expect_transpor
             "--eval_on_start=false",
             f"--max_train_row_tokens={SMOKE_ROW_CAP}",
         ]
-    if kind in ("smoke", "overfit", "overfit8", "overfit8h", "overfit8e"):
+    if kind in ("smoke", "overfit", "overfit8", "overfit8h", "overfit8e", "overfit1h", "overfit8m", "main"):
         overrides.append(BLACKWELL_ATTN)
     for item in shlex.split(extra):
         if not re.fullmatch(r"--[a-z0-9_.]+=\S+", item):
@@ -734,7 +912,29 @@ def build_plan(kind: str, wall_cap_min: int, max_model_len: int, expect_transpor
         "wall_cap_min": wall_cap_min,
         "max_model_len": max_model_len,
         "expect_transport": expect_transport,
+        "whitecircle": WHITECIRCLE,
+        "resume": resume,
     }
+
+
+def parse_resume(kind: str, run: str, checkpoint: str, warm_start: bool, extra: str) -> dict | None:
+    """build_plan's ``resume``: None without --resume-run, else the run, the checkpoint ('' for the newest finished)
+    and the mode, 'exact' or 'warm'."""
+    if not run:
+        if checkpoint or warm_start:
+            raise SystemExit("--resume-checkpoint and --warm-start need --resume-run")
+        return None
+    if kind in ("check", "init"):
+        raise SystemExit(f"{kind} trains nothing, so it takes no --resume-run")
+    if not RESUME_RUN_NAME.fullmatch(run):
+        raise SystemExit(f"--resume-run takes a run name under the Volume's /runs, got {run!r}")
+    if checkpoint and not CHECKPOINT_NAME.fullmatch(checkpoint):
+        raise SystemExit(f"--resume-checkpoint takes checkpoint-N, got {checkpoint!r}")
+    if re.search(r"--(resume_from_checkpoint|init_adapter_from)=", extra):
+        raise SystemExit(
+            "--resume-run sets the trainer's resume_from_checkpoint or init_adapter_from; drop it from --extra"
+        )
+    return {"run": run, "checkpoint": checkpoint, "mode": "warm" if warm_start else "exact"}
 
 
 def recipe_int(recipe: str, overrides: list[str], key: str, default: int) -> int:
@@ -753,6 +953,13 @@ def episodes_per_step(plan: dict, ranks: int) -> tuple[int, int]:
         plan["recipe"], plan["overrides"], "gradient_accumulation_steps", 1
     )
     return per_rank * ranks, recipe_int(plan["recipe"], plan["overrides"], "num_generations", 8)
+
+
+def recipe_scores_whitecircle(recipe: str) -> bool:
+    """Whether ``recipe`` lists a ``source: whitecircle`` reward term; read without PyYAML, which the launching machine
+    may lack."""
+    text = (CHECKOUT / recipe).read_text(encoding="utf-8")
+    return re.search(r"^\s*-?\s*source:\s*['\"]?whitecircle\b", text, re.M) is not None
 
 
 def reject_layout(plan: dict) -> None:
@@ -774,6 +981,11 @@ def reject_layout(plan: dict) -> None:
                 f"{gpu_count(option) - plan['servers']} trainer ranks); TRL's RepeatSampler would drop the tasks past "
                 f"{episodes // generations} each step. Use the GPU count the recipe's header names."
             )
+    if recipe_scores_whitecircle(plan["recipe"]) and not plan["whitecircle"] and not plan["init_only"]:
+        raise SystemExit(
+            f"{plan['recipe']} has a whitecircle reward term, which reads {WHITECIRCLE_KEY}; set "
+            f"GTM_MODAL_WHITECIRCLE=1 to attach the {WHITECIRCLE_SECRET} Modal secret"
+        )
     if TIMEOUT_MIN > MODAL_MAX_TIMEOUT_MIN:
         raise SystemExit(f"GTM_MODAL_TIMEOUT_MIN={TIMEOUT_MIN} is over Modal's {MODAL_MAX_TIMEOUT_MIN} min limit")
     if plan["wall_cap_min"] + STOP_GRACE_MIN > TIMEOUT_MIN:
@@ -788,9 +1000,11 @@ def staged_summary() -> str:
     return f"{len(files)} files, {sum(p.stat().st_size for p in files) / 1e6:.1f} MB"
 
 
-def any_ignored(rel: Path) -> bool:
-    """Whether Modal's walk drops ``rel``: it prunes a directory the callable ignores, so check every prefix."""
-    return any(is_unstaged(Path(*rel.parts[:i])) for i in range(1, len(rel.parts) + 1))
+def any_ignored(rel: Path, tests: bool = False) -> bool:
+    """Whether Modal's walk drops ``rel`` from the training stage (the tests stage when ``tests``): it prunes a
+    directory the callable ignores, so check every prefix."""
+    ignore = is_unstaged_for_tests if tests else is_unstaged
+    return any(ignore(Path(*rel.parts[:i])) for i in range(1, len(rel.parts) + 1))
 
 
 def log_plan(plan: dict) -> None:
@@ -802,8 +1016,9 @@ def log_plan(plan: dict) -> None:
         f"vllm-python sets: {', '.join(VLLM_PROCESS_ENV)}; drops dist-packages dirs from LD_LIBRARY_PATH",
         f"GPU options in order (GTM_MODAL_GPUS): {GPUS}; Modal timeout {TIMEOUT_MIN} min (GTM_MODAL_TIMEOUT_MIN); "
         f"wall-clock cap {plan['wall_cap_min']} min, then exit {WALL_CAP_EXIT}",
-        f"secrets: {HF_SECRET} (HF_TOKEN), {SEARCH_SECRET} ({', '.join(sorted(set(SEARCH_KEYS.values())))}); "
-        "rollout servers get no search key",
+        f"secrets: {HF_SECRET} (HF_TOKEN), {SEARCH_SECRET} ({', '.join(sorted(set(SEARCH_KEYS.values())))})"
+        + (f", {WHITECIRCLE_SECRET} ({WHITECIRCLE_KEY}, GTM_MODAL_WHITECIRCLE=1)" if plan["whitecircle"] else "")
+        + "; rollout servers get no search or White Circle key",
         f"checkout: {CHECKOUT} -> {CHECKOUT_MOUNT} -> copy at {CHECKOUT_COPY} ({staged_summary()})",
     ]
     for option in GPUS:
@@ -824,8 +1039,22 @@ def log_plan(plan: dict) -> None:
             )
     if not plan["init_only"]:
         nproc = gpu_count(GPUS[0]) - plan["servers"]
+        overrides = list(plan["overrides"])
+        if resume := plan.get("resume"):
+            root = f"{DATA_ROOT}/runs/{resume['run']}/checkpoints"
+            checkpoint = Path(root) / (resume["checkpoint"] or "checkpoint-<N>")
+            overrides += resume_overrides(resume, checkpoint)
+            what = (
+                "a warm start: only the adapters load; step 0, a fresh optimizer, LR schedule and data position, "
+                "and this recipe's dataset and max_steps"
+                if resume["mode"] == "warm"
+                else "an exact resume: step count, optimizer, LR schedule, RNG, data position and pending prefetch "
+                "rounds continue, and max_steps counts from the source run's step 0"
+            )
+            which = resume["checkpoint"] or "the newest checkpoint-N with trainer_state.json, picked in the container"
+            lines.append(f"resume from Volume halo-runs {root}/ ({which}): {what}")
         cmd = trainer_command(
-            nproc, "<run>/config.yaml", f"/mnt/halo/runs/{plan['run_name']}/checkpoints", plan["overrides"]
+            nproc, "<run>/config.yaml", f"{DATA_ROOT}/runs/{plan['run_name']}/checkpoints", overrides
         )
         lines.append(f"  CUDA_VISIBLE_DEVICES=<trainer GPUs> PYTHONPATH={CHECKOUT_COPY} {shlex.join(cmd)}")
     lines.append(f"logs and per-step completions: hf://buckets/{RUNS_BUCKET}/runs/{plan['run_name']}/ every {LOG_SYNC_S} s "
@@ -852,6 +1081,18 @@ def check() -> None:
 
 
 @app.local_entrypoint()
+def tests(paths: str = "", pytest_args: str = "") -> None:
+    """CPU only, no GPU, TESTS_TIMEOUT_MIN cap: pytest on LINUX_TESTS (or --paths) in the trainer image."""
+    if run_tests is None:
+        raise SystemExit("the tests entrypoint needs GTM_MODAL_TESTS=1 when the app is imported; use run.sh tests")
+    command = tests_command(paths, pytest_args)
+    logger.info(f"tests: {shlex.join(command)}")
+    status = run_tests.remote(command)
+    if status != 0:
+        raise SystemExit(status)
+
+
+@app.local_entrypoint()
 def init(
     wall_cap_min: int = 25, max_model_len: int = DEFAULT_MAX_MODEL_LEN, expect_transport: str = "p2p",
     skip_prefetch: bool = False,
@@ -862,61 +1103,148 @@ def init(
 
 @app.local_entrypoint()
 def smoke(
-    wall_cap_min: int = 120, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False
-) -> None:
+    wall_cap_min: int = 120, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
     """5 steps of the ep1 recipe, a save at step 5, no eval, FA4, rows over SMOKE_ROW_CAP counted."""
-    launch(build_plan("smoke", wall_cap_min, max_model_len, "", extra), skip_prefetch)
+    launch(
+        build_plan("smoke", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
 
 
 @app.local_entrypoint()
 def overfit(
-    wall_cap_min: int = 240, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False
-) -> None:
+    wall_cap_min: int = 240, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
     """The one-server overfit32 recipe (config overfit32_v2), FA4: 1 server and 2 trainer ranks, so 3 GPUs a
     container (run.sh overfit sets GTM_MODAL_GPUS=B300:3 and GTM_MODAL_TIMEOUT_MIN=250 unless the shell does)."""
-    launch(build_plan("overfit", wall_cap_min, max_model_len, "", extra), skip_prefetch)
+    launch(
+        build_plan("overfit", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
 
 
 @app.local_entrypoint()
 def overfit8(
-    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False
-) -> None:
+    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
     """The overfit8 recipe (config overfit8), FA4: 1 server and 4 trainer ranks, all 8 tasks x 8 samples every step,
     30 steps (run.sh overfit8 sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115 unless the shell does)."""
-    launch(build_plan("overfit8", wall_cap_min, max_model_len, "", extra), skip_prefetch)
+    launch(
+        build_plan("overfit8", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
 
 
 @app.local_entrypoint()
 def overfit8h(
-    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False
-) -> None:
+    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
     """overfit8's layout and schedule on the hiring recipe (config overfit8_hiring, hiring_order_gate near): the 8
     hiring tasks x 8 samples every step (run.sh overfit8h sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115
     unless the shell does)."""
-    launch(build_plan("overfit8h", wall_cap_min, max_model_len, "", extra), skip_prefetch)
+    launch(
+        build_plan("overfit8h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
 
 
 @app.local_entrypoint()
 def overfit8e(
-    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False
-) -> None:
+    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
     """overfit8's tasks, layout and schedule graded with evidence_credit on and hiring_order_gate near (run.sh
     overfit8e sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115 unless the shell does)."""
-    launch(build_plan("overfit8e", wall_cap_min, max_model_len, "", extra), skip_prefetch)
+    launch(
+        build_plan("overfit8e", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def overfit1h(
+    wall_cap_min: int = 40, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
+    """overfit8e's layout and grading on one hiring task (config overfit1_hiring: HR3T-055 in 8 rows) with
+    hiring_near_credit 0.25: 8 groups of 8 samples every step, 16 steps (run.sh overfit1h sets GTM_MODAL_GPUS=B300:5
+    and GTM_MODAL_TIMEOUT_MIN=50 unless the shell does)."""
+    launch(
+        build_plan("overfit1h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def overfit8m(
+    wall_cap_min: int = 90, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
+    """overfit8e's layout on config overfit8_main (2 extracted hiring, 2 extracted team tech, funding, M&A, open stack,
+    tech presence) with the job-board function filter, hiring_near_credit 0.25 and 30 turns: all 8 tasks x 8 samples
+    every step, 25 steps (run.sh overfit8m sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=100 unless the shell
+    does)."""
+    launch(
+        build_plan("overfit8m", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def main(
+    wall_cap_min: int = 600, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+) -> None:  # fmt: skip
+    """The main arm: config main_arm (461 train tasks in a step-by-step schedule, 137 eval tasks), overfit8m's grading
+    with the function filter per task and free funding and M&A extras a shown text backs inside the prompt's filters,
+    20 turns, 150 steps, eval at 0 and every 50 (run.sh main sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=610
+    unless the shell does). The cap allows about 165 s a step plus 4 eval passes and startup; past it, continue with
+    --resume-run."""
+    launch(
+        build_plan("main", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        skip_prefetch,
+    )
 
 
 DEFAULT_CAPS = {
-    "check": 30, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105, "overfit8e": 105,
+    "check": 30, "tests": TESTS_TIMEOUT_MIN, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105, "overfit8e": 105,
+    "overfit1h": 40, "overfit8m": 90, "main": 600,
 }  # fmt: skip
 # The GPUs and Modal timeout run.sh gives a kind when the shell sets no GTM_MODAL_GPUS or GTM_MODAL_TIMEOUT_MIN;
 # --print-plan uses them the same way.
-KIND_GPUS = {"overfit": "B300:3", "overfit8": "B300:5", "overfit8h": "B300:5", "overfit8e": "B300:5"}
-KIND_TIMEOUT_MIN = {"overfit": 250, "overfit8": 115, "overfit8h": 115, "overfit8e": 115}
+KIND_GPUS = {
+    "overfit": "B300:3",
+    "overfit8": "B300:5",
+    "overfit8h": "B300:5",
+    "overfit8e": "B300:5",
+    "overfit1h": "B300:5",
+    "overfit8m": "B300:5",
+    "main": "B300:5",
+}
+KIND_TIMEOUT_MIN = {
+    "overfit": 250,
+    "overfit8": 115,
+    "overfit8h": 115,
+    "overfit8e": 115,
+    "overfit1h": 50,
+    "overfit8m": 100,
+    "main": 610,
+}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a run's plan offline; launch with `modal run`.")
     parser.add_argument("--print-plan", choices=KINDS, required=True)
     parser.add_argument("--extra", default="", help="trainer overrides, as --extra on smoke and overfit")
+    parser.add_argument("--resume-run", default="", help="start from this run's checkpoint on the Volume")
+    parser.add_argument("--resume-checkpoint", default="", help="checkpoint-N of --resume-run (default: newest)")
+    parser.add_argument("--warm-start", action="store_true", help="load only --resume-run's adapters into a new run")
+    parser.add_argument("--paths", default="", help="tests: test paths, space-separated (default LINUX_TESTS)")
+    parser.add_argument("--pytest-args", default="", help="tests: extra pytest arguments")
     args = parser.parse_args()
     if "GTM_MODAL_GPUS" not in os.environ and args.print_plan in KIND_GPUS:
         GPUS = [KIND_GPUS[args.print_plan]]
@@ -924,10 +1252,22 @@ if __name__ == "__main__":
         TIMEOUT_MIN = KIND_TIMEOUT_MIN[args.print_plan]
     if args.print_plan == "check":
         logger.info(f"check: CPU container on {TRAINER_IMAGE} + {VLLM_IMAGE} pieces; runs check_image, no GPU")
+    elif args.print_plan == "tests":
+        files = [
+            p for p in CHECKOUT.rglob("*") if p.is_file() and not any_ignored(p.relative_to(CHECKOUT), tests=True)
+        ]
+        logger.info(
+            f"tests: CPU container (8 CPUs, 32 GiB, no GPU, no secret) on {TRAINER_IMAGE} + {', '.join(PYTEST_PINS)}; "
+            f"Modal timeout {TESTS_TIMEOUT_MIN} min\n"
+            f"checkout: {CHECKOUT} -> {CHECKOUT_MOUNT} -> copy at {CHECKOUT_COPY} "
+            f"({len(files)} files, {sum(p.stat().st_size for p in files) / 1e6:.1f} MB)\n"
+            f"  cd {CHECKOUT_COPY} && PYTHONPATH={CHECKOUT_COPY} {shlex.join(tests_command(args.paths, args.pytest_args))}"
+        )
     else:
         kind_plan = build_plan(
             args.print_plan, DEFAULT_CAPS[args.print_plan], DEFAULT_MAX_MODEL_LEN,
             "p2p" if args.print_plan == "init" else "", args.extra,
+            args.resume_run, args.resume_checkpoint, args.warm_start,
         )  # fmt: skip
         reject_layout(kind_plan)
         log_plan(kind_plan)

@@ -1,12 +1,14 @@
 """Async environmental GRPO trainer: multi-turn rollouts from Ray actors over vLLM or SGLang, weights synced
 back over NCCL. No CP (``logits_to_keep`` and global log-prob sums)."""
 
+import logging
 from typing import Any
 
 import torch
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_context
 
+from halo.checkpoint.parallel.adapters import warm_start_adapters
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.diagnostics.phase_timers import Phase
 from halo.environments.environment_base import EnvironmentBase
@@ -16,6 +18,7 @@ from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, resolve_ro
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
+from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -57,6 +60,8 @@ from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.grpo.rollout.completions_logging import DecoupledCompletionsLogMixin, unbounded_completion_logs
 from halo.trainers.grpo.row_span_stash import RowSpanStashMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_environment_spec(environment_config, environment_cls, environment_kwargs) -> tuple[Any, dict]:
@@ -120,6 +125,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
 
     def __init__(self, *args, **kwargs):
         self.async_config = kwargs.pop("async_config", None) or AsyncRolloutConfig()
+        self._init_adapter_from: str | None = kwargs.pop("init_adapter_from", None)
         self._use_chunked_grpo_logprobs = self.async_config.use_chunked_grpo_logprobs
         self._log_phase_times = self.async_config.log_phase_times
         _, kwargs = self._begin_on_policy_init(args, kwargs)
@@ -225,9 +231,25 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     def train(self, *args, **kwargs):
         try:
             self._init_async_components()
+            self._warm_start_adapters(kwargs.get("resume_from_checkpoint", args[0] if args else None))
             return super().train(*args, **kwargs)
         finally:
             self._cleanup_async_components()
+
+    def _warm_start_adapters(self, resume_from_checkpoint) -> None:
+        """COLLECTIVE. Load ``init_adapter_from``'s adapters ahead of the train-begin push, which then ships them to the
+        engines. A resume takes its own checkpoint's adapters instead, so relaunching a warm-started run's config with
+        ``resume_from_checkpoint`` continues it."""
+        if not self._init_adapter_from:
+            return
+        if resume_from_checkpoint:
+            if is_global_main_process():
+                logger.info(
+                    f"init_adapter_from={self._init_adapter_from} is ignored: resuming from "
+                    f"{resume_from_checkpoint}, whose adapters carry this run's training."
+                )
+            return
+        warm_start_adapters(self._init_adapter_from, self.model, is_cp_mode=self.parallelism_config.is_cp_mode)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         # Gated on the attempt stamp, not the synced one: the cadence gate declines most steps, and

@@ -228,3 +228,7 @@ def test_snapshot_day_is_today_for_frozen_job_lists(frozen_dir):
         FrozenBoards(frozen_dir)("search_job_board", {"company": "Zephyr Tools"})
     )
     assert found["today"] == date(2026, 12, 3) and len(found["jobs"]) == 23
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

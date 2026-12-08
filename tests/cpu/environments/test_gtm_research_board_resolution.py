@@ -38,8 +38,6 @@ from halo.environments.tasks.gtm_research.job_board_search import (
 from halo.environments.tasks.gtm_research.request_pacing import WorkdayPacer
 from halo.environments.tasks.gtm_research.safe_fetch import CurlResponse
 
-pytestmark = pytest.mark.cpu
-
 WORKDAY_OK = {"total": 3, "jobPostings": [], "facets": []}
 
 
@@ -309,3 +307,7 @@ def test_a_site_that_spells_the_name_is_named_in_the_evidence(tmp_path):
     _put_workday_site(search.cache, ref)
     evidence = _resolver(search, "Hach").check_ref(ref, None)
     assert evidence == "Workday site 'HachJobs' of tenant 'veralto' spells the company name"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

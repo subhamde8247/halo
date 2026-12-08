@@ -89,6 +89,7 @@ _EXPECTED = {
     "EnvironmentalGRPOScriptArguments": {
         "answer_field": "'answer'",
         "context_fields": "None",
+        "init_adapter_from": "None",
         "max_prompt_length": "None",
         "prompt_field": "'prompt'",
     },

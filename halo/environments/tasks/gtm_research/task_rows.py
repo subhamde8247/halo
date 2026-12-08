@@ -29,6 +29,9 @@ GRADING_RULE_COLUMN = "grading_rule"
 # Task set v3.2 rows carry the reply format here instead of in the prompt; the environment appends it to the system
 # prompt. Empty for earlier task sets, whose rows get the plain system prompt.
 ANSWER_FORMAT_BLOCK_COLUMN = "answer_format_block"
+# Whether the row's episodes may pass search_job_board a function (true, false, or empty for a family it was never
+# decided for); read only under the environment's job_board_function_filter per_task.
+JOB_BOARD_FUNCTION_FILTER_COLUMN = "job_board_function_filter"
 # The columns of a training row, as Halo's dataset reader and ``context_fields`` read them.
 TRAINING_COLUMNS = ("prompt", "answer", "family", "task_id", GRADING_RULE_COLUMN, ANSWER_FORMAT_BLOCK_COLUMN)
 

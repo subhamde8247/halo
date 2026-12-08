@@ -761,6 +761,12 @@ TEAM_MAX_LISTED = 8
 TEAM_SIMILARITY = 0.8
 HIRING_RANK_MIN_GAP = 1.25
 HIRING_RANK_ORDER_WEIGHT = 0.7
+# Values of grade's hiring_order_gate, which picks how the rules in HIRING_GATED_RULES score order. "off" is the rules
+# as gtm_bench grades them. "near" is a training-time variant: right order with counts far from gold had earned about
+# 0.8, so under "near" a pair earns order credit only when both companies' counts are near gold.
+HIRING_ORDER_GATES = ("off", "near")
+# Count credit of at least 0.5: within sqrt(2), about 1.41x, of gold or of the nearer end of the accepted range.
+HIRING_RANK_NEAR_CREDIT = 0.5
 FUNDING_SCREEN_MAX_LISTED = 30
 FUNDING_SCREEN_TOLERANCE = 0.15
 MNA_SCREEN_MAX_LISTED = 20
@@ -2018,9 +2024,64 @@ def _tied_count_score(
     return score, order, w
 
 
-def _grade_hiring_rank_tied(pred: dict[str, Any], gold: dict[str, Any]) -> GradeResult:
+def _near_gated_score(
+    pairs: list[tuple[int, int]],
+    agrees: list[bool],
+    credits: list[float],
+    predicted: list[float | None],
+) -> tuple[float, dict[str, Any]]:
+    """hiring_order_gate "near": a graded pair counts only when the reply orders it right and both companies' count
+    credits reach HIRING_RANK_NEAR_CREDIT. score = weight x share of such pairs + (1 - weight) x mean count credit,
+    with no chance rescale, since shuffling a reply's own counts across its companies passes the gate on few pairs.
+    A reply giving every company the same count scores 0; no graded pair scores the mean count credit."""
+    gated = [
+        a and credits[hi] >= HIRING_RANK_NEAR_CREDIT and credits[lo] >= HIRING_RANK_NEAR_CREDIT
+        for (hi, lo), a in zip(pairs, agrees, strict=True)
+    ]
+    order = sum(gated) / len(pairs) if pairs else None
+    count_part = sum(credits) / len(credits)
+    given = [p for p in predicted if p is not None]
+    one_count = len(predicted) > 1 and len(given) == len(predicted) and len(set(given)) == 1
+    if one_count:
+        score = 0.0
+    elif order is None:
+        score = count_part
+    else:
+        score = HIRING_RANK_ORDER_WEIGHT * order + (1 - HIRING_RANK_ORDER_WEIGHT) * count_part
+    breakdown = {
+        "gate": "near",
+        "agreement": order,
+        "pairs": len(pairs),
+        "agreeing": sum(agrees),
+        "gated": sum(gated),
+        "count_credit_mean": count_part,
+    }
+    return score, breakdown
+
+
+def _tied_or_gated(
+    gate: str,
+    pairs: list[tuple[int, int]],
+    agrees: list[bool],
+    credits: list[float],
+    predicted: list[float | None],
+    count_rows: list[dict[str, Any]],
+) -> GradeResult:
+    """The tied rules' score and breakdown under ``gate``; ``count_rows`` are the per-company rows, without credit."""
+    if gate == "near":
+        score, order_info = _near_gated_score(pairs, agrees, credits, predicted)
+        rows = [{**row, "credit": credits[i]} for i, row in enumerate(count_rows)]
+        return GradeResult(score, {"order": order_info, "counts": rows})
+    score, order, w = _tied_count_score(len(credits), pairs, agrees, credits)
+    rows = [{**row, "credit": credits[i], "order_weight": w[i]} for i, row in enumerate(count_rows)]
+    return GradeResult(
+        score, {"order": {"agreement": order, "pairs": len(pairs), "agreeing": sum(agrees)}, "counts": rows}
+    )
+
+
+def _grade_hiring_rank_tied(pred: dict[str, Any], gold: dict[str, Any], gate: str = "off") -> GradeResult:
     """hiring_rank with each company's count credit tied to how well the reply orders it (:func:`_tied_count_score`),
-    so one count for every company scores 0."""
+    so one count for every company scores 0. ``gate`` "near" scores it by :func:`_near_gated_score` instead."""
     counts = gold.get("counts")
     if not isinstance(counts, list) or not counts:
         raise ValueError("hiring_rank gold needs a 'counts' list")
@@ -2038,28 +2099,17 @@ def _grade_hiring_rank_tied(pred: dict[str, Any], gold: dict[str, Any]) -> Grade
                 continue
             pairs.append((hi, lo))
             agrees.append(bool(any_count and hi in found and lo in found and _pair_agrees(found[hi], found[lo])))
-    credits = [_count_credit(found[i][1] if i in found else None, g_counts[i]) for i in range(len(counts))]
-    score, order, w = _tied_count_score(len(counts), pairs, agrees, credits)
-    return GradeResult(
-        score,
-        {
-            "order": {"agreement": order, "pairs": len(pairs), "agreeing": sum(agrees)},
-            "counts": [
-                {
-                    "company": _entity_label(c),
-                    "gold": g_counts[i],
-                    "predicted": found[i][1] if i in found else None,
-                    "credit": credits[i],
-                    "order_weight": w[i],
-                }
-                for i, c in enumerate(counts)
-            ],
-        },
-    )
+    predicted = [found[i][1] if i in found else None for i in range(len(counts))]
+    credits = [_count_credit(predicted[i], g_counts[i]) for i in range(len(counts))]
+    rows = [
+        {"company": _entity_label(c), "gold": g_counts[i], "predicted": predicted[i]} for i, c in enumerate(counts)
+    ]
+    return _tied_or_gated(gate, pairs, agrees, credits, predicted, rows)
 
 
-def _grade_hiring_rank_range_tied(pred: dict[str, Any], gold: dict[str, Any]) -> GradeResult:
-    """hiring_rank_range with count credit tied to order credit, as in :func:`_grade_hiring_rank_tied`."""
+def _grade_hiring_rank_range_tied(pred: dict[str, Any], gold: dict[str, Any], gate: str = "off") -> GradeResult:
+    """hiring_rank_range with count credit tied to order credit, as in :func:`_grade_hiring_rank_tied`, or scored by
+    :func:`_near_gated_score` under ``gate`` "near"."""
     counts = gold.get("counts")
     if not isinstance(counts, list) or not counts:
         raise ValueError("hiring_rank_range gold needs a 'counts' list")
@@ -2078,24 +2128,13 @@ def _grade_hiring_rank_range_tied(pred: dict[str, Any], gold: dict[str, Any]) ->
             hi, lo = (i, j) if upper == 0 else (j, i)
             pairs.append((hi, lo))
             agrees.append(bool(any_count and hi in found and lo in found and _pair_agrees(found[hi], found[lo])))
-    credits = [_range_credit(found[i][1] if i in found else None, *ranges[i]) for i in range(len(counts))]
-    score, order, w = _tied_count_score(len(counts), pairs, agrees, credits)
-    return GradeResult(
-        score,
-        {
-            "order": {"agreement": order, "pairs": len(pairs), "agreeing": sum(agrees)},
-            "counts": [
-                {
-                    "company": _entity_label(c),
-                    "gold_range": list(ranges[i]),
-                    "predicted": found[i][1] if i in found else None,
-                    "credit": credits[i],
-                    "order_weight": w[i],
-                }
-                for i, c in enumerate(counts)
-            ],
-        },
-    )
+    predicted = [found[i][1] if i in found else None for i in range(len(counts))]
+    credits = [_range_credit(predicted[i], *ranges[i]) for i in range(len(counts))]
+    rows = [
+        {"company": _entity_label(c), "gold_range": list(ranges[i]), "predicted": predicted[i]}
+        for i, c in enumerate(counts)
+    ]
+    return _tied_or_gated(gate, pairs, agrees, credits, predicted, rows)
 
 
 def _screen_entries(pred: dict[str, Any], key: str, limit: int) -> list[tuple[str, Any]]:
@@ -2256,6 +2295,12 @@ GRADING_RULES: dict[str, GradingRule] = {
     ),
 }
 
+# The rules hiring_order_gate switches, each with its grader that takes the gate.
+HIRING_GATED_RULES: dict[str, Callable[[dict[str, Any], dict[str, Any], str], GradeResult]] = {
+    "hiring_rank_tied": _grade_hiring_rank_tied,
+    "hiring_rank_range_tied": _grade_hiring_rank_range_tied,
+}
+
 
 def grade(
     rule: str,
@@ -2263,15 +2308,21 @@ def grade(
     gold: Any,
     shown_urls: list[str] | None = None,
     shown_texts: dict[str, list[str]] | None = None,
+    hiring_order_gate: str = "off",
 ) -> GradeResult:
     """Score ``predicted`` (the parsed answer, ``None`` on a parse failure) against ``gold`` under ``rule``; the score
     is clamped to ``[0, 1]`` (``[-1, 1]`` under a ``signed`` rule) and rounded to 6 places. A malformed prediction
     scores the floor of that range, 0 or -1, with ``error`` set. ``shown_urls``, the URLs the episode fetched or got
     back from web_search and search_job_board, is read only by the rules in :data:`SHOWN_URL_RULES`, which raise
     ``ValueError`` without it. ``shown_texts``, the episode's evidence (:attr:`EpisodeEvidence.texts`), is read only
-    by the rules in :data:`SHOWN_TEXT_RULES`, which raise ``ValueError`` without it. Raises
-    ``ValueError`` for an unknown rule or a gold answer the rule cannot read, and ``TypeError`` for a gold that is not
-    a JSON object: those are dataset faults, not model errors."""
+    by the rules in :data:`SHOWN_TEXT_RULES`, which raise ``ValueError`` without it. ``hiring_order_gate`` (one of
+    :data:`HIRING_ORDER_GATES`) picks how the rules in :data:`HIRING_GATED_RULES` score order and leaves every other
+    rule alone. Raises ``ValueError`` for an unknown rule or a gold answer the rule cannot read, and ``TypeError`` for a
+    gold that is not a JSON object: those are dataset faults, not model errors."""
+    if hiring_order_gate not in HIRING_ORDER_GATES:
+        raise ValueError(
+            f"hiring_order_gate must be one of {', '.join(HIRING_ORDER_GATES)}, got {hiring_order_gate!r}"
+        )
     if rule not in GRADING_RULES:
         raise ValueError(f"unknown grading rule {rule!r}; known rules: {', '.join(sorted(GRADING_RULES))}")
     if isinstance(gold, str):
@@ -2285,6 +2336,8 @@ def grade(
         result = _grade_open_stack_grounded(predicted, gold, shown_urls, prior=SHOWN_URL_RULES[rule])
     elif rule in SHOWN_TEXT_RULES:
         result = _grade_open_stack_grounded_named(predicted, gold, shown_texts)
+    elif rule in HIRING_GATED_RULES:
+        result = HIRING_GATED_RULES[rule](predicted, gold, hiring_order_gate)
     else:
         result = GRADING_RULES[rule].grade(predicted, gold)
     result.score = round(max(floor, min(1.0, float(result.score))), 6)

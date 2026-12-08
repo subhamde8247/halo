@@ -132,7 +132,7 @@ LoRA initialises B at zero, so the adapter's distance from the base model shows 
 |---|---|
 | `adapter/lora_B_norm`, `adapter/lora_A_norm` | Frobenius norm over every B (A) matrix together |
 | `adapter/lora_B_norm_sum`, `adapter/lora_B_norm_mean` | Sum and mean of the per-module norms; `adapter/lora_B_modules` counts them |
-| `adapter/lora_B_norm/{attention,expert,other}`, `adapter/lora_B_norm_mean/{kind}` | The same split by module kind, read off the parameter name (`experts` or `attn` in it) |
+| `adapter/lora_B_norm/{attention,expert,other}`, `adapter/lora_B_norm_mean/{kind}` | The same split by module kind, read off the parameter name: a native grouped expert adapter (`<weight>_lora_A`/`_lora_B`, such as gpt-oss's `mlp.gate_proj_gmm_lora_B`) or `experts` in it is expert, `attn` in it is attention |
 | `adapter/lora_BA_norm/<module>` | `‖B·A‖` (unscaled by `alpha/r`) of the first and last attention modules, from the `r × r` Grams |
 | `adapter/norm_time_s` | What the measurement cost the step |
 

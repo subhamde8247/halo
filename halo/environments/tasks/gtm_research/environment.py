@@ -44,6 +44,8 @@ from halo.environments.tasks.gtm_research.disk_cache import DiskCache
 from halo.environments.tasks.gtm_research.frozen_boards import FrozenBoards, is_frozen_answer
 from halo.environments.tasks.gtm_research.grading import (
     GRADING_RULES,
+    HIRING_GATED_RULES,
+    HIRING_ORDER_GATES,
     SHOWN_TEXT_RULES,
     SHOWN_URL_RULES,
     EpisodeEvidence,
@@ -183,6 +185,22 @@ UNPARSED_ARGUMENTS_KEY = "_raw"
 TOOL_CALL_WORKERS = 64
 
 
+def hiring_grade_parts(breakdown: dict[str, Any], gate: str) -> dict[str, Any]:
+    """The parts of a tied hiring rule's grade kept with the episode: the gate, the order term (0 for a reply with no
+    ranking or no graded pair), graded and gated pair counts (gated is None under "off") and the plain mean count
+    credit, which "off" does not score but logs for comparison."""
+    order = breakdown.get("order") or {}
+    credits = [row["credit"] for row in breakdown.get("counts") or []]
+    return {
+        "gate": gate,
+        "order": float(order.get("agreement") or 0.0),
+        "pairs": int(order.get("pairs") or 0),
+        "agreeing": int(order.get("agreeing") or 0),
+        "gated": order.get("gated"),
+        "count_credit_mean": sum(credits) / len(credits) if credits else 0.0,
+    }
+
+
 def tool_latency_metrics(latencies: dict[str, list[float]]) -> dict[str, float]:
     """One episode's tool time: the total always, the mean and slowest call and each tool's mean only when a call
     ran, so an episode without one does not pull the trainer's mean over episodes toward zero."""
@@ -301,6 +319,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         context_budget_tokens: int | None = None,
         budget_wrap_up_frac: float = DEFAULT_BUDGET_WRAP_UP_FRAC,
         slice_by_task: bool = False,
+        hiring_order_gate: str = "off",
         **kwargs,
     ):
         """``tool_mode``: ``replay`` serves only recorded results (a miss answers "not in snapshot"), ``record`` calls
@@ -332,7 +351,11 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         next prompt passes it in tokens leads into the answer turns, and one past ``budget_wrap_up_frac`` of it gets
         the wrap-up notice once (``None`` or 0 = no budget). ``slice_by_task``: each episode also carries a ``task``
         slice of its row's ``task_id``, so the trainer logs ``task/<task_id>/reward``, ``/count`` and the other sliced
-        metrics per task; for a small overfit set, since a full train set would log a key set per task."""
+        metrics per task; for a small overfit set, since a full train set would log a key set per task.
+        ``hiring_order_gate``: how the ``hiring_rank_tied`` and ``hiring_rank_range_tied`` rules score order (grading's
+        ``HIRING_ORDER_GATES``); ``off`` grades as gtm_bench does, ``near`` credits a rightly ordered pair only when both
+        counts are near gold. Under either, a hiring episode logs ``episode/hiring_order`` and
+        ``episode/hiring_count_credit``."""
         owner = type(self).__name__
         if tool_mode not in TOOL_MODES:
             raise ValueError(f"{owner}: tool_mode must be one of {', '.join(TOOL_MODES)}, got {tool_mode!r}")
@@ -400,6 +423,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         require_finite(owner, gt=0, job_board_budget_s=job_board_budget_s)
         require_finite(owner, gt=0, fetch_deadline_s=fetch_deadline_s, tool_call_timeout_s=tool_call_timeout_s)
         require_bool(owner, render_fallback=render_fallback, slice_by_task=slice_by_task)
+        if hiring_order_gate not in HIRING_ORDER_GATES:
+            raise ValueError(
+                f"{owner}: hiring_order_gate must be one of {', '.join(HIRING_ORDER_GATES)}, got {hiring_order_gate!r}"
+            )
         if tool_call_timeout_s <= max(job_board_budget_s, fetch_deadline_s):
             raise ValueError(
                 f"{owner}: tool_call_timeout_s ({tool_call_timeout_s:g}) must exceed job_board_budget_s "
@@ -460,6 +487,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         self.context_budget_tokens = context_budget_tokens or None
         self.budget_wrap_up_frac = float(budget_wrap_up_frac)
         self.slice_by_task = slice_by_task
+        self.hiring_order_gate = hiring_order_gate
         self._tools: RecordedTools | None = None
         self._tools_lock = threading.Lock()
         self._info_lock = threading.Lock()
@@ -1006,7 +1034,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if isinstance(evidence, EpisodeEvidence):
             shown = {"shown_texts": evidence.texts, "shown_urls": list(evidence.texts)}
         try:
-            result = grade(rule, predicted, gold, **shown)
+            result = grade(rule, predicted, gold, **shown, hiring_order_gate=self.hiring_order_gate)
         except (ValueError, TypeError, KeyError) as exc:
             return self._invalid_grade(trajectory, f"gold_error: {rule}: {type(exc).__name__}: {exc}"[:300])
         trajectory.info[GRADE_KEY] = {
@@ -1015,6 +1043,8 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             "parse_error": parse_error,
             "grade_error": result.error,
         }
+        if rule in HIRING_GATED_RULES:
+            trajectory.info[GRADE_KEY]["hiring"] = hiring_grade_parts(result.breakdown, self.hiring_order_gate)
         return self._signed_grade(result.score)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
@@ -1038,6 +1068,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         metrics["episode/elided_results"] = float(
             len(elided_indices(trajectory.messages[:last], self.keep_tool_results))
         )
+        hiring = graded.get("hiring")
+        if hiring:
+            metrics["episode/hiring_order"] = hiring["order"]
+            metrics["episode/hiring_count_credit"] = hiring["count_credit_mean"]
         if QUOTA_REMAINING_KEY in trajectory.info:
             metrics["episode/search_quota_remaining"] = float(trajectory.info[QUOTA_REMAINING_KEY])
         metrics.update(tool_latency_metrics(trajectory.info.get(TOOL_LATENCIES_KEY) or {}))

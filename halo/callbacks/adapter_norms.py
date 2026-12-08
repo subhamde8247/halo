@@ -45,7 +45,12 @@ def lora_matrix(name: str) -> str | None:
 
 
 def module_kind(name: str) -> str:
+    """The module kind a parameter belongs to. A native grouped expert adapter (``<weight>_lora_A`` / ``_lora_B``) is
+    an expert one wherever it hangs: gpt-oss's EP MoE layer registers it on the MLP itself
+    (``mlp.gate_proj_gmm_lora_B``, ``mlp.down_proj_lora_A``), with no ``experts`` in the path."""
     parts = name.split(".")
+    if parts[-1].endswith((f"_{LORA_A}", f"_{LORA_B}")):
+        return EXPERT
     if any(part == "experts" or part.startswith("experts_") for part in parts):
         return EXPERT
     if any("attn" in part or "attention" in part for part in parts):

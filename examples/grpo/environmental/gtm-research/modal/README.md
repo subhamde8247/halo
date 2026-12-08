@@ -93,9 +93,12 @@ $PY -m modal run gtm_grpo_onebox.py::init
 $PY -m modal run gtm_grpo_onebox.py::smoke
 GTM_MODAL_GPUS=B300:3 GTM_MODAL_TIMEOUT_MIN=250 $PY -m modal run gtm_grpo_onebox.py::overfit   # bash run.sh overfit sets both
 GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 $PY -m modal run gtm_grpo_onebox.py::overfit8  # bash run.sh overfit8 sets both
+GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 $PY -m modal run gtm_grpo_onebox.py::overfit8h # bash run.sh overfit8h sets both
 ```
 
-`overfit8` runs `gptoss-20b-gtm-research-lora-ep1-overfit8-onebox.yaml`: config `overfit8`, 1 server and 4 trainer ranks on 5 B300s, 30 steps of 64 episodes, every one of the 8 tasks with 8 samples in every step. TRL's `RepeatSampler` keeps only whole chunks of `episodes per step / num_generations` rows per pass over the dataset, so with 8 rows a step covers all 8 only at 64 episodes; the launcher refuses a GPU count that gives anything else, and `--print-plan` prints each option's episodes and tasks per step. The recipe sets `slice_by_task`, so each step logs `task/<task_id>/reward`, `/count` and `/solve_rate`, and the log sync writes them to `per_task_rewards.csv` beside `metrics.log`; `adapter_norm_steps: 1` logs `adapter/*` norms every step. `--print-plan overfit` and `--print-plan overfit8` use the GPUs and timeout `run.sh` would set when the shell sets none.
+`overfit8` runs `gptoss-20b-gtm-research-lora-ep1-overfit8-onebox.yaml`: config `overfit8`, 1 server and 4 trainer ranks on 5 B300s, 30 steps of 64 episodes, every one of the 8 tasks with 8 samples in every step. TRL's `RepeatSampler` keeps only whole chunks of `episodes per step / num_generations` rows per pass over the dataset, so with 8 rows a step covers all 8 only at 64 episodes; the launcher refuses a GPU count that gives anything else, and `--print-plan` prints each option's episodes and tasks per step. The recipe sets `slice_by_task`, so each step logs `task/<task_id>/reward`, `/count` and `/solve_rate`, and the log sync writes them to `per_task_rewards.csv` beside `metrics.log`; `adapter_norm_steps: 1` logs `adapter/*` norms every step. `--print-plan overfit`, `--print-plan overfit8` and `--print-plan overfit8h` use the GPUs and timeout `run.sh` would set when the shell sets none.
+
+`overfit8h` is `overfit8` with `gptoss-20b-gtm-research-lora-ep1-overfit8-hiring-onebox.yaml`: config `overfit8_hiring` (the 8 hiring tasks of overfit32_v2) and `hiring_order_gate: near`, with the same layout, schedule and coverage check. It logs `family/<family>/hiring_order` and `/hiring_count_credit` beside the per-task rewards.
 
 Run the cheap checks in this order, and stop at the first failure:
 

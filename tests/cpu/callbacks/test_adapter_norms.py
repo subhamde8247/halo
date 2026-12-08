@@ -99,6 +99,11 @@ def _expected(model: nn.Module) -> dict[str, float]:
         ("base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight", "lora_A", ATTENTION),
         ("model.layers.3.mlp.experts.gate_up_proj_lora_B", "lora_B", EXPERT),
         ("model.layers.3.mlp.experts.lora_A.default.weight", "lora_A", EXPERT),
+        # gpt-oss at EP=1: the grouped expert adapters sit on the MLP, with no experts in the path.
+        ("base_model.model.model.layers.3.mlp.gate_proj_gmm_lora_B", "lora_B", EXPERT),
+        ("base_model.model.model.layers.3.mlp.up_proj_gmm_lora_A", "lora_A", EXPERT),
+        ("base_model.model.model.layers.3.mlp.down_proj_lora_B", "lora_B", EXPERT),
+        ("base_model.model.model.layers.3.mlp.down_proj_bias", None, OTHER),
         ("model.lm_head.lora_B.default.weight", "lora_B", OTHER),
         ("model.layers.0.self_attn.q_proj.base_layer.weight", None, ATTENTION),
         ("model.layers.0.self_attn.sinks", None, ATTENTION),

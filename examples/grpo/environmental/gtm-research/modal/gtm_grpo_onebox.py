@@ -7,6 +7,7 @@ trainer on the rest, weight sync over NCCL on localhost.
     modal run gtm_grpo_onebox.py::smoke                           # GPUs: 5 steps, save at 5, no eval
     GTM_MODAL_GPUS=B300:3 GTM_MODAL_TIMEOUT_MIN=250 modal run gtm_grpo_onebox.py::overfit   # overfit32_v2, 1 server
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8  # all 8 tasks every step
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8h # 8 hiring tasks, near gate
 
 The image is the PR #447 recipe of human-docs/modal.md ("Online and environmental GRPO"): Halo's Blackwell trainer
 image plus the vLLM image's packages in /opt/vllm-env and its patches, shim and gpt-oss parsers under /opt, started
@@ -99,11 +100,14 @@ CHAT_TEMPLATE = f"{CHECKOUT_COPY}/jinja-templates/gpt-oss/gpt-oss-harmony.jinja"
 RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1.yaml"
 OVERFIT_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit32-onebox.yaml"
 OVERFIT8_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-onebox.yaml"
-KIND_RECIPES = {"overfit": OVERFIT_RECIPE, "overfit8": OVERFIT8_RECIPE}
+OVERFIT8_HIRING_RECIPE = (
+    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-hiring-onebox.yaml"
+)
+KIND_RECIPES = {"overfit": OVERFIT_RECIPE, "overfit8": OVERFIT8_RECIPE, "overfit8h": OVERFIT8_HIRING_RECIPE}
 # Kinds whose every step must roll out every task of the dataset, by task count. TRL's RepeatSampler keeps only whole
 # chunks of per_device_train_batch_size x gradient_accumulation_steps x ranks / num_generations rows per pass, so the
 # chunk has to be the whole dataset.
-FULL_COVERAGE_TASKS = {"overfit8": 8}
+FULL_COVERAGE_TASKS = {"overfit8": 8, "overfit8h": 8}
 HTTP_PORT = 8000
 GROUP_PORT = 51216
 # The recipes pin eager attention for Hopper; Blackwell images carry FA4, which keeps gpt-oss's sinks.
@@ -663,7 +667,7 @@ def prefetch(recipe_text: str) -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 # On the launching machine
 
-KINDS = ("check", "init", "smoke", "overfit", "overfit8")
+KINDS = ("check", "init", "smoke", "overfit", "overfit8", "overfit8h")
 
 
 def build_plan(kind: str, wall_cap_min: int, max_model_len: int, expect_transport: str, extra: str) -> dict:
@@ -679,7 +683,7 @@ def build_plan(kind: str, wall_cap_min: int, max_model_len: int, expect_transpor
             "--eval_on_start=false",
             f"--max_train_row_tokens={SMOKE_ROW_CAP}",
         ]
-    if kind in ("smoke", "overfit", "overfit8"):
+    if kind in ("smoke", "overfit", "overfit8", "overfit8h"):
         overrides.append(BLACKWELL_ATTN)
     for item in shlex.split(extra):
         if not re.fullmatch(r"--[a-z0-9_.]+=\S+", item):
@@ -847,11 +851,21 @@ def overfit8(
     launch(build_plan("overfit8", wall_cap_min, max_model_len, "", extra), skip_prefetch)
 
 
-DEFAULT_CAPS = {"check": 30, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105}
+@app.local_entrypoint()
+def overfit8h(
+    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False
+) -> None:
+    """overfit8's layout and schedule on the hiring recipe (config overfit8_hiring, hiring_order_gate near): the 8
+    hiring tasks x 8 samples every step (run.sh overfit8h sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115
+    unless the shell does)."""
+    launch(build_plan("overfit8h", wall_cap_min, max_model_len, "", extra), skip_prefetch)
+
+
+DEFAULT_CAPS = {"check": 30, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105}
 # The GPUs and Modal timeout run.sh gives a kind when the shell sets no GTM_MODAL_GPUS or GTM_MODAL_TIMEOUT_MIN;
 # --print-plan uses them the same way.
-KIND_GPUS = {"overfit": "B300:3", "overfit8": "B300:5"}
-KIND_TIMEOUT_MIN = {"overfit": 250, "overfit8": 115}
+KIND_GPUS = {"overfit": "B300:3", "overfit8": "B300:5", "overfit8h": "B300:5"}
+KIND_TIMEOUT_MIN = {"overfit": 250, "overfit8": 115, "overfit8h": 115}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a run's plan offline; launch with `modal run`.")

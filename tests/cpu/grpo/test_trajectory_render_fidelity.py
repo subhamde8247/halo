@@ -121,7 +121,7 @@ def _stub(tok):
     stub._context_limit = types.MethodType(Trainer._context_limit, stub)
     stub._tokenize_trajectory = types.MethodType(Trainer._tokenize_trajectory, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
-    for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
+    for name in ("_template_kwargs", "_episode_tools_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub
 

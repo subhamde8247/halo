@@ -180,7 +180,7 @@ def _make_trainer_stub(tok):
     stub._render_messages_to_ids = types.MethodType(Trainer._render_messages_to_ids, stub)
     stub._context_limit = types.MethodType(Trainer._context_limit, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
-    for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
+    for name in ("_template_kwargs", "_episode_tools_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub
 
@@ -215,7 +215,7 @@ def test_per_turn_prompt_uses_engine_ids_verbatim():
     stub._render_messages_to_ids = _no_render
     stub._context_limit = types.MethodType(Trainer._context_limit, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
-    for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
+    for name in ("_template_kwargs", "_episode_tools_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
 
     rows = stub._tokenize_trajectory_turns(result)
@@ -379,6 +379,7 @@ def test_every_turn_over_the_cap_trains_as_one_masked_row():
 def _turns_stub():
     stub = types.SimpleNamespace(
         _warned_once=set(),
+        _tools_schema=None,
         _rollout_routing_replay=False,
         async_config=types.SimpleNamespace(
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
@@ -390,7 +391,7 @@ def _turns_stub():
     stub._context_limit = lambda: 10**9
     stub._tokenize_trajectory = lambda result: (torch.tensor([0]),) * 3
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
-    for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
+    for name in ("_template_kwargs", "_episode_tools_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub
 
@@ -446,6 +447,7 @@ def test_turns_path_records_context_overflow():
 def _render_stub(render):
     stub = types.SimpleNamespace(
         _warned_once=set(),
+        _tools_schema=None,
         _rollout_routing_replay=False,
         _rollout_backend="vllm",
         _batch_errors=BatchBuildFence(),
@@ -464,7 +466,7 @@ def _render_stub(render):
     stub._invalidate_unrenderable_episode = types.MethodType(Trainer._invalidate_unrenderable_episode, stub)
     stub._tokenize_trajectory = types.MethodType(Trainer._tokenize_trajectory, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
-    for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
+    for name in ("_template_kwargs", "_episode_tools_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub
 
@@ -659,6 +661,7 @@ def test_a_rewriting_views_per_turn_render_is_the_prompt_the_env_sent():
 
     stub = _render_stub(render)
     stub._rollout_env = env
+    stub._tools_schema = env.get_tools_schema()
     rows = stub._tokenize_trajectory_turns(RolloutResult(prompt="q", trajectory=traj))
     assert len(rows) == 3 and seen == sent[:3]
 
@@ -670,6 +673,7 @@ def test_a_rewriting_view_drops_an_episode_with_a_turn_missing_its_sampled_ids()
     next(m for m in traj.messages if m.role == "assistant").token_ids = None
     stub = _render_stub(lambda *_a, **_k: [1, 2, 3])
     stub._rollout_env = env
+    stub._tools_schema = env.get_tools_schema()
     rows = stub._tokenize_trajectory_turns(RolloutResult(prompt="q", trajectory=traj))
     assert [row.loss_mask.tolist() for row in rows] == [[0]]
     assert traj.episode_invalid and "rewrites earlier turns" in traj.info[EPISODE_INVALID_REASON_KEY]

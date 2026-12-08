@@ -27,6 +27,7 @@ from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from halo.subclass_registry import iter_subclasses
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
+from tests.common.env_grpo_batch import engine_view_env
 
 
 def _environment_classes(base: type = EnvironmentBase) -> list[type]:
@@ -591,6 +592,7 @@ def _turns_trainer():
     trainer._warned_once = set()
     trainer.async_config = SimpleNamespace(rollout_chat_template_kwargs={}, max_train_row_tokens=None)
     trainer._carry_reasoning = False
+    trainer._rollout_env = engine_view_env()
     trainer._rows_over_cap = 0
     trainer._context_limit = lambda: 100_000
     trainer.eos_token_id = 2
@@ -635,6 +637,7 @@ def _render_trainer():
     trainer._batch_errors = BatchBuildFence()
     trainer.async_config = SimpleNamespace(rollout_chat_template_kwargs={}, max_train_row_tokens=None)
     trainer._carry_reasoning = False
+    trainer._rollout_env = engine_view_env()
     trainer._rows_over_cap = 0
     trainer._context_limit = lambda: 100_000
     trainer._tokenizer = type("T", (), {"name_or_path": "fake"})()

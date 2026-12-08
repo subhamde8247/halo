@@ -12,6 +12,7 @@ from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.messages import Message, Trajectory
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
+from tests.common.env_grpo_batch import engine_view_env
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -32,6 +33,7 @@ def _stub(tokenizer):
         eos_token_id=tokenizer.eos_token_id,
         pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
         _tools_schema=None,  # resolved None → cached_property short-circuits, no env built
+        _rollout_env=engine_view_env(),
         _batch_errors=BatchBuildFence(),
         async_config=SimpleNamespace(rollout_chat_template_kwargs={}, max_train_row_tokens=None),
         _carry_reasoning=False,
@@ -40,7 +42,7 @@ def _stub(tokenizer):
     stub._tokenizer = tokenizer  # mirror __init__: processing_class may be a Processor
     stub._render_messages_to_ids = MethodType(DistributedAsyncEnvironmentalGRPOTrainer._render_messages_to_ids, stub)
     stub._context_limit = MethodType(DistributedAsyncEnvironmentalGRPOTrainer._context_limit, stub)
-    for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
+    for name in ("_template_kwargs", "_episode_tools_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, MethodType(getattr(DistributedAsyncEnvironmentalGRPOTrainer, name), stub))
     stub._masked_trajectory_tensors = MethodType(
         DistributedAsyncEnvironmentalGRPOTrainer._masked_trajectory_tensors, stub
@@ -174,6 +176,7 @@ def _tokenize_with(tok, reasoning_effort):
         eos_token_id=1,
         pad_token_id=0,
         _tools_schema=None,
+        _rollout_env=engine_view_env(),
         _batch_errors=BatchBuildFence(),
         async_config=SimpleNamespace(rollout_chat_template_kwargs={}, max_train_row_tokens=None),
         _carry_reasoning=False,
@@ -182,7 +185,7 @@ def _tokenize_with(tok, reasoning_effort):
     stub._tokenizer = tok
     stub._render_messages_to_ids = MethodType(DistributedAsyncEnvironmentalGRPOTrainer._render_messages_to_ids, stub)
     stub._context_limit = MethodType(DistributedAsyncEnvironmentalGRPOTrainer._context_limit, stub)
-    for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
+    for name in ("_template_kwargs", "_episode_tools_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, MethodType(getattr(DistributedAsyncEnvironmentalGRPOTrainer, name), stub))
     traj = Trajectory(reasoning_effort=reasoning_effort)
     traj.add_message(Message.user("solve it"))

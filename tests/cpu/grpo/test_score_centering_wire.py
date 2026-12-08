@@ -20,6 +20,7 @@ from halo.trainers.grpo.environmental.trajectory_tokenize import TurnRow, single
 from halo.trainers.grpo.objective.score_centering import TOPK_IDS_KEY, TOPK_LOGPS_KEY
 from halo.trainers.grpo.rounds.packed_rounds import SLOT_ACTIVE_KEY, SLOT_ROWS_KEY
 from halo.trainers.grpo.rounds.row_order import permute_rows
+from tests.common.env_grpo_batch import engine_view_env
 
 K = 3
 
@@ -137,6 +138,7 @@ def test_a_per_turn_row_carries_its_messages_candidates_and_a_missing_capture_is
         processing_class=tokenizer,
         _tokenizer=tokenizer,
         _tools_schema=None,
+        _rollout_env=engine_view_env(),
         _rollout_routing_replay=False,
         async_config=types.SimpleNamespace(
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=K
@@ -150,6 +152,7 @@ def test_a_per_turn_row_carries_its_messages_candidates_and_a_missing_capture_is
         "_context_limit",
         "_tokenize_trajectory_turns",
         "_template_kwargs",
+        "_episode_tools_kwargs",
         "_admit_row",
         "_sampled_turn_row",
     ):

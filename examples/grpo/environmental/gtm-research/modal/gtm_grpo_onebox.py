@@ -210,6 +210,9 @@ def is_unstaged_for_tests(path: Path) -> bool:
     parts = path.parts
     if not parts or parts[0] in TESTS_UNSTAGED_TOP or UNSTAGED_DIRS.intersection(parts):
         return True
+    # whitehalo's own tests hold a fixture private key that the secret scan flags, and no test run here reads them.
+    if parts[:3] == ("packages", "whitehalo", "tests"):
+        return True
     if UNSTAGED_NAME.match(parts[-1]) or parts[-1].endswith(".log"):
         return True
     full = CHECKOUT / path

@@ -18,9 +18,14 @@ from tests.common.world_metrics import attach_world_metrics
 
 
 def engine_view_env(carry_reasoning: bool = False) -> types.SimpleNamespace:
-    """The trainer renders each turn's prompt off its environment's view; a plain environment's is the engine view."""
+    """The trainer renders each turn's prompt off its environment's view; a plain environment's is the engine view,
+    with no tools for any row."""
     return types.SimpleNamespace(
-        observation_view=lambda messages: engine_view(messages, carry_reasoning), rewrites_history_in_view=False
+        observation_view=lambda messages: engine_view(messages, carry_reasoning),
+        rewrites_history_in_view=False,
+        TOOLS_ARRIVE_ON_RESET=False,
+        get_tools_schema=lambda: None,
+        tools_schema_for=lambda context: None,
     )
 
 

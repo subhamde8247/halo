@@ -14,6 +14,7 @@ from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.trainers.grpo.environmental.routing_replay import RoutingReplayInjector
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer as Trainer
+from tests.common.env_grpo_batch import engine_view_env
 from tests.common.routing import BareEPLayer, raw_routing_payload
 from tests.common.world_metrics import attach_world_metrics, flushed_metrics
 
@@ -65,6 +66,8 @@ def _host():
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
         _carry_reasoning=False,
+        _rollout_env=engine_view_env(),
+        _tools_schema=None,
         _rows_over_cap=0,
         _warned_once=set(),
         _is_correction=False,
@@ -79,6 +82,7 @@ def _host():
         "_masked_trajectory_tensors",
         "_context_limit",
         "_template_kwargs",
+        "_episode_tools_kwargs",
         "_admit_row",
         "_sampled_turn_row",
         "_stack_rows",

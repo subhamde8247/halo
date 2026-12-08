@@ -1364,21 +1364,11 @@ def _grade_subsidiary_v2(pred: dict[str, Any], gold: dict[str, Any]) -> GradeRes
     )
 
 
-def _grade_team_tech(pred: dict[str, Any], gold: dict[str, Any], normalised: bool = False) -> GradeResult:
-    """team_tech, or team_tech_norm when `normalised`: a second pass gives names
-    the first pass left unmatched a free gold team by normalised name."""
-    yes = gold.get("yes")
-    if not isinstance(yes, list):
-        raise ValueError("team_tech gold needs a 'yes' list")
-    if not isinstance(pred.get("teams"), list):
-        return GradeResult(0.0, {"error": "reply has no 'teams' list"}, "missing teams")
-    grey = gold.get("grey") or []
-    company = str(gold.get("company") or "")
-    listed = _listed(pred, "teams")[:TEAM_MAX_LISTED]
-    names = [_item_name(item) for item in listed]
-    evidence = [
-        item["evidence_url"] for item in listed if isinstance(item, dict) and isinstance(item.get("evidence_url"), str)
-    ]
+def _team_matches(
+    names: list[str | None], yes: list[Any], company: str, normalised: bool
+) -> tuple[dict[int, int], list[list[str]]]:
+    """(listed position -> gold team index, [name, gold team] pairs the normalised pass matched): team_tech's match,
+    then under ``normalised`` a second pass that gives names the first left unmatched a free gold team."""
     taken: set[int] = set()
     matched: dict[int, int] = {}
     for pos, name in enumerate(names):
@@ -1400,6 +1390,26 @@ def _grade_team_tech(pred: dict[str, Any], gold: dict[str, Any], normalised: boo
                 taken.add(i)
                 matched[pos] = i
                 by_norm.append([name, _entity_label(yes[i])])
+    return matched, by_norm
+
+
+def _grade_team_tech(pred: dict[str, Any], gold: dict[str, Any], normalised: bool = False) -> GradeResult:
+    """team_tech, or team_tech_norm when `normalised`: a second pass gives names
+    the first pass left unmatched a free gold team by normalised name."""
+    yes = gold.get("yes")
+    if not isinstance(yes, list):
+        raise ValueError("team_tech gold needs a 'yes' list")
+    if not isinstance(pred.get("teams"), list):
+        return GradeResult(0.0, {"error": "reply has no 'teams' list"}, "missing teams")
+    grey = gold.get("grey") or []
+    company = str(gold.get("company") or "")
+    listed = _listed(pred, "teams")[:TEAM_MAX_LISTED]
+    names = [_item_name(item) for item in listed]
+    evidence = [
+        item["evidence_url"] for item in listed if isinstance(item, dict) and isinstance(item.get("evidence_url"), str)
+    ]
+    matched, by_norm = _team_matches(names, yes, company, normalised)
+    taken = set(matched.values())
     found = [_entity_label(yes[matched[pos]]) for pos in sorted(matched)]
     unmatched = [
         name
@@ -1857,14 +1867,53 @@ def _texts_without_urls(value: Any) -> list[str]:
     return []
 
 
+_BOARD_URL = re.compile(r'"board":\s*\{[^{}]*?"url":\s*"([^"]+)"')
+_BOARD_FIGURE = re.compile(r'"(matched_any|matched_title|matched|total_jobs|count)":\s*(\d+)')
+_BOARD_JOB = re.compile(r'\{\s*"title":(.*?)"url":\s*"([^"]+)"', re.DOTALL)
+_JOB_PUBLISHED = re.compile(r'"published":\s*"(\d{4}-\d{2}-\d{2})')
+
+
+@dataclass
+class BoardCall:
+    """One search_job_board call that resolved a board: the names it was asked and answered under, every figure it
+    returned (match totals and per-department or per-team counts) and each posting it listed as (url, published day or
+    "", title matched the keyword)."""
+
+    names: list[str]
+    figures: list[int]
+    jobs: list[tuple[str, str, bool]]
+
+
+def _board_call(args: dict[str, Any], content: Any) -> BoardCall | None:
+    """The call's BoardCall, read with patterns so a result cut short by the observation limit still counts; None when
+    it resolved no board."""
+    raw = content if isinstance(content, str) else json.dumps(content)
+    board = _BOARD_URL.search(raw)
+    if board is None:
+        return None
+    names = [str(args.get(k)) for k in ("company", "domain") if args.get(k)]
+    head = raw[: board.start()]
+    names += re.findall(r'"company":\s*"([^"]+)"', head)[:1]
+    names.append(board.group(1).rstrip("/").rsplit("/", 1)[-1])
+    jobs = []
+    for body, url in _BOARD_JOB.findall(raw):
+        published = _JOB_PUBLISHED.search(body)
+        jobs.append((url, published.group(1) if published else "", '"title_match": true' in body))
+    return BoardCall(names, [int(v) for _, v in _BOARD_FIGURE.findall(raw)], jobs)
+
+
 @dataclass
 class EpisodeEvidence:
     """What one episode's tool results showed the model. ``texts`` maps each URL as a tool gave it to the texts the
-    model received for it (:data:`ShownTexts`); the text kept is capped at ``max_chars`` per episode."""
+    model received for it (:data:`ShownTexts`); the text kept is capped at ``max_chars`` per episode. ``board_calls``
+    holds each search_job_board call that resolved a board, and ``url_company`` each posting URL it listed -> the
+    company the call asked for: grade's ``evidence_credit`` reads both."""
 
     texts: ShownTexts = field(default_factory=dict)
     max_chars: int = EVIDENCE_MAX_CHARS
     chars: int = 0
+    board_calls: list[BoardCall] = field(default_factory=list)
+    url_company: dict[str, str] = field(default_factory=dict)
 
     def add(self, url: Any, text: str) -> None:
         if not isinstance(url, str) or not url.startswith("http"):
@@ -1895,6 +1944,11 @@ class EpisodeEvidence:
             if isinstance(result, dict) and result.get("error") and not (result.get("results") or result.get("jobs")):
                 return
             self._add_listed(result)
+            call = _board_call(args, content) if name == "search_job_board" else None
+            if call is not None:
+                self.board_calls.append(call)
+                for url, _, _ in call.jobs:
+                    self.url_company.setdefault(shown_url_key(url), call.names[0])
 
     def _add_listed(self, value: Any) -> None:
         if isinstance(value, dict):
@@ -2079,62 +2133,61 @@ def _tied_or_gated(
     )
 
 
-def _grade_hiring_rank_tied(pred: dict[str, Any], gold: dict[str, Any], gate: str = "off") -> GradeResult:
-    """hiring_rank with each company's count credit tied to how well the reply orders it (:func:`_tied_count_score`),
-    so one count for every company scores 0. ``gate`` "near" scores it by :func:`_near_gated_score` instead."""
+def _hiring_rank_parts(pred: dict[str, Any], gold: dict[str, Any], ranged: bool) -> GradeResult | tuple:
+    """(pairs, agrees, credits, predicted, rows) of a tied hiring rule's reply, or the GradeResult of a reply with no
+    ranking. ``ranged`` reads hiring_rank_range gold; ``rows`` are the per-company rows, without credit."""
+    rule = "hiring_rank_range" if ranged else "hiring_rank"
     counts = gold.get("counts")
     if not isinstance(counts, list) or not counts:
-        raise ValueError("hiring_rank gold needs a 'counts' list")
+        raise ValueError(f"{rule} gold needs a 'counts' list")
+    ranges = [_count_range(c) for c in counts] if ranged else []
     if not isinstance(pred.get("ranking"), list):
         return GradeResult(0.0, {"error": "reply has no 'ranking' list"}, "missing ranking")
-    g_counts = [to_number(c.get("count")) or 0.0 for c in counts]
+    g_counts = [] if ranged else [to_number(c.get("count")) or 0.0 for c in counts]
     found = _ranking_lookup(_ranking_entries(pred), counts)
     any_count = any((c or 0) > 0 for _, c in found.values())
     pairs: list[tuple[int, int]] = []
     agrees: list[bool] = []
     for i in range(len(counts)):
         for j in range(i + 1, len(counts)):
-            hi, lo = (i, j) if g_counts[i] >= g_counts[j] else (j, i)
-            if g_counts[hi] < HIRING_RANK_MIN_GAP * g_counts[lo] or g_counts[hi] == 0:
-                continue
+            if ranged:
+                upper = _ranges_separated(ranges[i], ranges[j])
+                if upper is None:
+                    continue
+                hi, lo = (i, j) if upper == 0 else (j, i)
+            else:
+                hi, lo = (i, j) if g_counts[i] >= g_counts[j] else (j, i)
+                if g_counts[hi] < HIRING_RANK_MIN_GAP * g_counts[lo] or g_counts[hi] == 0:
+                    continue
             pairs.append((hi, lo))
             agrees.append(bool(any_count and hi in found and lo in found and _pair_agrees(found[hi], found[lo])))
     predicted = [found[i][1] if i in found else None for i in range(len(counts))]
-    credits = [_count_credit(predicted[i], g_counts[i]) for i in range(len(counts))]
-    rows = [
-        {"company": _entity_label(c), "gold": g_counts[i], "predicted": predicted[i]} for i, c in enumerate(counts)
-    ]
-    return _tied_or_gated(gate, pairs, agrees, credits, predicted, rows)
+    if ranged:
+        credits = [_range_credit(predicted[i], *ranges[i]) for i in range(len(counts))]
+        rows = [
+            {"company": _entity_label(c), "gold_range": list(ranges[i]), "predicted": predicted[i]}
+            for i, c in enumerate(counts)
+        ]
+    else:
+        credits = [_count_credit(predicted[i], g_counts[i]) for i in range(len(counts))]
+        rows = [
+            {"company": _entity_label(c), "gold": g_counts[i], "predicted": predicted[i]} for i, c in enumerate(counts)
+        ]
+    return pairs, agrees, credits, predicted, rows
+
+
+def _grade_hiring_rank_tied(pred: dict[str, Any], gold: dict[str, Any], gate: str = "off") -> GradeResult:
+    """hiring_rank with each company's count credit tied to how well the reply orders it (:func:`_tied_count_score`),
+    so one count for every company scores 0. ``gate`` "near" scores it by :func:`_near_gated_score` instead."""
+    parts = _hiring_rank_parts(pred, gold, ranged=False)
+    return parts if isinstance(parts, GradeResult) else _tied_or_gated(gate, *parts)
 
 
 def _grade_hiring_rank_range_tied(pred: dict[str, Any], gold: dict[str, Any], gate: str = "off") -> GradeResult:
     """hiring_rank_range with count credit tied to order credit, as in :func:`_grade_hiring_rank_tied`, or scored by
     :func:`_near_gated_score` under ``gate`` "near"."""
-    counts = gold.get("counts")
-    if not isinstance(counts, list) or not counts:
-        raise ValueError("hiring_rank_range gold needs a 'counts' list")
-    ranges = [_count_range(c) for c in counts]
-    if not isinstance(pred.get("ranking"), list):
-        return GradeResult(0.0, {"error": "reply has no 'ranking' list"}, "missing ranking")
-    found = _ranking_lookup(_ranking_entries(pred), counts)
-    any_count = any((c or 0) > 0 for _, c in found.values())
-    pairs: list[tuple[int, int]] = []
-    agrees: list[bool] = []
-    for i in range(len(counts)):
-        for j in range(i + 1, len(counts)):
-            upper = _ranges_separated(ranges[i], ranges[j])
-            if upper is None:
-                continue
-            hi, lo = (i, j) if upper == 0 else (j, i)
-            pairs.append((hi, lo))
-            agrees.append(bool(any_count and hi in found and lo in found and _pair_agrees(found[hi], found[lo])))
-    predicted = [found[i][1] if i in found else None for i in range(len(counts))]
-    credits = [_range_credit(predicted[i], *ranges[i]) for i in range(len(counts))]
-    rows = [
-        {"company": _entity_label(c), "gold_range": list(ranges[i]), "predicted": predicted[i]}
-        for i, c in enumerate(counts)
-    ]
-    return _tied_or_gated(gate, pairs, agrees, credits, predicted, rows)
+    parts = _hiring_rank_parts(pred, gold, ranged=True)
+    return parts if isinstance(parts, GradeResult) else _tied_or_gated(gate, *parts)
 
 
 def _screen_entries(pred: dict[str, Any], key: str, limit: int) -> list[tuple[str, Any]]:
@@ -2238,6 +2291,597 @@ def _grade_mna_screen(pred: dict[str, Any], gold: dict[str, Any]) -> GradeResult
     )
 
 
+# --- evidence_credit: credit for what the episode's own tool results back ----------------------------------------
+# Under grade's evidence_credit "on", the rules in EVIDENCE_RULES pay first for items a text the episode showed backs,
+# then for closeness to gold. A list scores EVIDENCE_SHARE_WEIGHT x the share of its items backed + the rest x recall x
+# precision: a backed gold item earns full recall credit and an unbacked one EVIDENCE_UNSUPPORTED_CREDIT, and in
+# precision an unbacked or filter-breaking extra costs 1 and a backed one EVIDENCE_SUPPORTED_EXTRA_WEIGHT, since gold
+# can miss true items. A hiring count earns HIRING_BACKED_CREDIT when a job-board call resolved that company and the
+# count is no larger than what those calls showed, and the rest by closeness to gold. A right label earns full credit
+# only when a shown text backs it. Every check reads only the reply, the gold, the prompt and the episode's tool results.
+EVIDENCE_CREDIT_MODES = ("off", "on")
+EVIDENCE_UNSUPPORTED_CREDIT = 0.25
+EVIDENCE_SUPPORTED_EXTRA_WEIGHT = 0.25
+# Weight of the share of listed items a shown text backs, beside recall x precision.
+EVIDENCE_SHARE_WEIGHT = 0.2
+HIRING_BACKED_CREDIT = 0.3
+# Slack over the largest job-board figure a stated count may reach: this share of it, or 1.
+HIRING_FIGURE_TOLERANCE = 0.1
+# A funding page backs a stated amount within this factor of it either way, which covers a round reported in another
+# currency and converted to dollars.
+FUNDING_BACKING_RATIO = 1.6
+# list_qualification_v2_chance's credit for a right label no shown text backs, between "unknown" (0.5) and backed (1).
+LQ_UNSUPPORTED_CREDIT = 0.75
+# A documentation page shows what a product can do, not that a company uses it: one counts only on the company's own
+# host, and an integration, connector or marketplace page never counts.
+_DOC_HOST_PREFIXES = ("docs.", "doc.", "developer.", "developers.", "help.", "support.")
+_DOC_PATH = re.compile(r"/(docs?|documentation)(/|$)", re.IGNORECASE)
+_INTEGRATION_PATH = re.compile(r"/(integrations?|connectors?|marketplace)(/|$)", re.IGNORECASE)
+_PROMPT_DOMAIN = re.compile(r"\(([a-z0-9-]+(?:\.[a-z0-9-]+)+)\)")
+# An amount with a currency mark before it ("$150 million", "€12m", "CHF 20 million", "US$40m") or a currency word
+# after it ("150 million dollars", "12 millions d'euros").
+_MONEY = re.compile(
+    r"(?:\$|\b(?:usd|eur|gbp|chf|cad|aud|sek|inr|rs)\.?)\s*(\d+(?:[.,]\d+)*)\s*(billion|million|bn|mn|mln|b|m)\b"
+    r"|(\d+(?:[.,]\d+)?)\s*(billion|million|bn|mn|m)s?\s*(?:of\s+|d')?(?:usd|dollars?|eur|euros?|pounds?|francs?|gbp|chf)"
+)
+_MONEY_SCALE = {"billion": 1e9, "bn": 1e9, "b": 1e9, "million": 1e6, "mn": 1e6, "mln": 1e6, "m": 1e6}
+
+
+def is_doc_page(url_key: str, own_hosts: list[str]) -> bool:
+    """Whether the page at ``url_key`` (a :func:`shown_url_key`) cannot back an item: an integration page, or a
+    documentation page on a host none of ``own_hosts`` (the company's domain labels) is part of."""
+    host, _, path = url_key.partition("/")
+    if _INTEGRATION_PATH.search("/" + path):
+        return True
+    documentation = host.startswith(_DOC_HOST_PREFIXES) or bool(_DOC_PATH.search("/" + path))
+    return documentation and not any(h in host for h in own_hosts)
+
+
+# Where each prompt template of the single-company families puts the company, tried in order; "{c}" is the company.
+_PROMPT_COMPANY_CUES = tuple(
+    re.compile(cue.replace("{c}", r"(?P<c>[^?:;]+?)"))
+    for cue in (
+        r"Account research on {c}\. ",
+        r"Doing account research on {c}\. ",
+        r"who uses .+? inside {c}\. ",
+        r"subsidiaries of {c} (?:for|use) ",
+        r"I'm working the {c} group\. ",
+        r"the companies {c} owns\. ",
+        r"^{c} owns several businesses",
+        r"Has {c} made any acquisitions",
+        r"M&A activity at {c}\. ",
+        r"List the companies {c} bought",
+        r"Which companies has {c} acquired",
+        r"Who has {c} acquired",
+        r"Before my call with {c}: ",
+        r"(?:tools|platforms) {c} uses as of",
+        r"stack at {c}(?:\. | as of)",
+        r"What does {c} use internally",
+        r"What's {c}'s ",
+        r"(?:tools|platforms) does {c} use, as of",
+        r"Before I reach out to {c}: ",
+        r"whether {c} uses ",
+        r"Does {c} use ",
+        r"Working the {c} account",
+        r"Quick check on {c}\. ",
+        r"I'm prospecting {c}\. ",
+    )
+)
+# Where a tech_presence prompt puts the product, tried in order.
+_PROMPT_TECH_CUES = tuple(
+    re.compile(cue.replace("{t}", r"(?P<t>[^?:;]+?)"))
+    for cue in (
+        r" uses {t} internally",
+        r"are they an? {t} shop",
+        r" use {t} for its own work",
+        r"Do they run {t} in-house",
+        r"Is {t} part of their stack",
+        r"Do they use {t} themselves",
+        r"in place of {t}(?:\.|,| is)",
+    )
+)
+
+
+def prompt_company(prompt: str | None) -> tuple[str, str] | None:
+    """(name, domain or "") of the company a single-company prompt asks about, read by the templates' cues; None when
+    no cue matches."""
+    for cue in _PROMPT_COMPANY_CUES:
+        match = cue.search(prompt or "")
+        if match:
+            name = match.group("c").strip()
+            domain = _PROMPT_DOMAIN.search(name)
+            if domain:
+                return name[: domain.start()].strip(), domain.group(1)
+            return name, ""
+    return None
+
+
+def prompt_tech(prompt: str | None) -> str | None:
+    """The product a tech_presence prompt asks about, read by the templates' cues; None when no cue matches."""
+    for cue in _PROMPT_TECH_CUES:
+        match = cue.search(prompt or "")
+        if match:
+            return match.group("t").strip()
+    return None
+
+
+def prompt_amount_floor(prompt: str | None) -> float | None:
+    """The first dollar amount the prompt states ("at least $150 million"), the floor a funding screen sets."""
+    amounts = text_amounts(prompt or "")
+    return amounts[0] if amounts else None
+
+
+def text_amounts(text: str) -> list[float]:
+    """Every amount ``text`` writes with a currency mark and a million or billion unit, as a plain number in that
+    currency."""
+    out = []
+    for m in _MONEY.finditer(_fold_text(text.replace("€", " eur ").replace("£", " gbp ").replace("₹", " inr "))):
+        number, unit = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        # A lone comma followed by one or two digits is a decimal comma ("12,5 millions").
+        decimal = number.count(",") == 1 and len(number.split(",")[1]) < 3
+        value = float(number.replace(",", ".") if decimal else number.replace(",", ""))
+        out.append(value * _MONEY_SCALE[unit])
+    return out
+
+
+@dataclass
+class _Shown:
+    """An episode's evidence folded for matching: URL key -> folded texts, and job-posting URL key -> company."""
+
+    pages: dict[str, list[str]]
+    url_company: dict[str, str]
+    board_calls: list[BoardCall]
+    own_hosts: list[str] = field(default_factory=list)
+
+    @classmethod
+    def build(cls, evidence: EpisodeEvidence) -> "_Shown":
+        pages: dict[str, list[str]] = {}
+        for url, texts in evidence.texts.items():
+            pages.setdefault(shown_url_key(url), []).extend(_fold_text(_URL_IN_TEXT.sub(" ", t)) for t in texts)
+        return cls(pages, dict(evidence.url_company), list(evidence.board_calls))
+
+    def cited(self, urls: list[str]) -> list[tuple[str, str]]:
+        """(url key, text) for each shown text under one of ``urls``."""
+        keys = dict.fromkeys(shown_url_key(u) for u in urls)
+        return [(k, t) for k in keys for t in self.pages.get(k, [])]
+
+    def all(self) -> list[tuple[str, str]]:
+        return [(k, t) for k, texts in self.pages.items() for t in texts]
+
+
+def _patterns(forms: list[str]) -> list[re.Pattern[str]]:
+    return [p for p in (_name_pattern(f) for f in dict.fromkeys(forms) if f) if p]
+
+
+def _item_forms(name: str, entity: Any = None) -> list[str]:
+    """The spellings a text may name an item by: the gold entity's (when matched) and the reply's own, each with the
+    forms ``_ALIASES`` treats as the same product."""
+    forms = [f for part in _paren_aliases(name) for f in _product_forms(part)]
+    return forms + (_product_forms(entity) if entity is not None else [])
+
+
+def _company_forms(name: str, domain: str = "") -> list[str]:
+    """A company's name, its first word when that has 4+ letters, its domain and the domain's first label."""
+    forms = [name, domain, domain.split(".")[0] if len(domain.split(".")[0]) >= 4 else ""]
+    words = normalize_name(name).split()
+    if len(words) > 1 and len(words[0]) >= 4:
+        forms.append(words[0])
+    return [f for f in forms if f]
+
+
+def _mentions(text: str, patterns: list[re.Pattern[str]]) -> bool:
+    return any(p.search(text) for p in patterns)
+
+
+def _backing(
+    shown: _Shown,
+    texts: list[tuple[str, str]],
+    item: list[re.Pattern[str]],
+    also: list[list[re.Pattern[str]]],
+    company: list[re.Pattern[str]] | None = None,
+) -> bool:
+    """Whether one of ``texts`` that :func:`is_doc_page` does not rule out names the item and each pattern group in
+    ``also``, and the company (by name, or by being a posting a job-board call for it listed) when ``company`` is
+    given."""
+    for key, text in texts:
+        if is_doc_page(key, shown.own_hosts):
+            continue
+        if not _mentions(text, item) or not all(_mentions(text, group) for group in also):
+            continue
+        if company is None or _mentions(text, company):
+            return True
+        listed_for = shown.url_company.get(key)
+        if listed_for and _mentions(_fold_text(listed_for), company):
+            return True
+    return False
+
+
+@dataclass
+class _Item:
+    """One listed item under evidence_credit: ``earned`` is the gold credit it takes before the support factor (0 for
+    an item gold does not hold), ``gold`` whether it matched a gold item, ``ignored`` a grey or otherwise unscored one."""
+
+    name: str
+    gold: bool
+    supported: bool
+    earned: float = 0.0
+    violates: bool = False
+    ignored: bool = False
+
+
+def _evidence_list_score(items: list[_Item], denominator: int, quality: float | None = None) -> GradeResult:
+    """EVIDENCE_SHARE_WEIGHT x share of scored items backed and inside the prompt's filter + the rest x quality x
+    precision. quality defaults to the support-weighted recall over ``denominator`` gold items; precision is matched /
+    (matched + unbacked extras + filter breakers + EVIDENCE_SUPPORTED_EXTRA_WEIGHT x backed extras)."""
+    scored = [it for it in items if not it.ignored]
+    matched = [it for it in scored if it.gold and not it.violates]
+    violating = [it for it in scored if it.violates]
+    extras = [it for it in scored if not it.gold and not it.violates]
+    backed_extras = sum(it.supported for it in extras)
+    unbacked_extras = len(extras) - backed_extras
+    if quality is None:
+        earned = sum(it.earned * (1.0 if it.supported else EVIDENCE_UNSUPPORTED_CREDIT) for it in matched)
+        quality = min(1.0, earned / denominator) if denominator else 1.0
+    cost = len(violating) + unbacked_extras + EVIDENCE_SUPPORTED_EXTRA_WEIGHT * backed_extras
+    kept = max(len(matched), 1)
+    precision = kept / (kept + cost) if matched or not denominator else 0.0
+    backed = [it for it in scored if it.supported and not it.violates]
+    share = len(backed) / len(scored) if scored else 0.0
+    score = EVIDENCE_SHARE_WEIGHT * share + (1 - EVIDENCE_SHARE_WEIGHT) * quality * precision
+    return GradeResult(
+        score,
+        {
+            "evidence": {
+                "listed": len(scored),
+                "supported_items": len(backed),
+                "supported_gold": sum(it.supported for it in matched),
+                "unsupported_gold": sum(not it.supported for it in matched),
+                "supported_extras": backed_extras,
+                "unsupported_extras": unbacked_extras,
+                "filter_violations": len(violating),
+                "share": share,
+                "quality": quality,
+                "precision": precision,
+            },
+            "items": [vars(it) for it in items],
+        },
+    )
+
+
+@dataclass
+class _EvidenceTask:
+    """What an evidence rule reads besides the reply and the gold."""
+
+    shown: _Shown
+    prompt: str | None
+
+    def company_patterns(self, fallback: str = "") -> list[re.Pattern[str]] | None:
+        """Patterns for the company the prompt asks about (``fallback`` when no template cue finds one), and the
+        company's host labels set on ``shown`` for :func:`is_doc_page`."""
+        found = prompt_company(self.prompt) or ((fallback, "") if fallback else None)
+        if not found or not found[0]:
+            return None
+        name, domain = found
+        hosts = [domain.split(".")[0], normalize_name(name).replace(" ", "")]
+        self.shown.own_hosts = [h for h in hosts if len(h) >= 3]
+        return _patterns(_company_forms(name, domain))
+
+
+def _evidence_funding_screen(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
+    """A listed company earns, per gold round it matches, funding_screen's 0.5 + 0.5 if the amount is within 15%; it is
+    backed when one shown text names it and an amount within FUNDING_BACKING_RATIO of the one it states; a stated
+    amount under the prompt's floor breaks the prompt's filter."""
+    rounds = gold.get("rounds")
+    if not isinstance(rounds, list):
+        raise ValueError("funding_screen gold needs a 'rounds' list")
+    if not isinstance(pred.get("companies"), list):
+        return GradeResult(0.0, {"error": "reply has no 'companies' list"}, "missing companies")
+    floor = prompt_amount_floor(task.prompt)
+    texts = task.shown.all()
+    items: list[_Item] = []
+    credited: set[int] = set()
+    for name, entry in _screen_entries(pred, "companies", FUNDING_SCREEN_MAX_LISTED):
+        hits = [
+            i for i, r in enumerate(rounds) if _entity_match(name, r) or _entity_match(_strip_glued_domain(name, r), r)
+        ]
+        stated = to_number(entry.get("amount_usd"))
+        g_amount = to_number(rounds[hits[0]].get("amount_usd")) if hits else None
+        amount = _as_millions(stated, g_amount if hits else 1e6) if stated is not None else None
+        # A company listed again earns no round a first entry took and counts as an extra.
+        fresh = [i for i in hits if i not in credited]
+        credited.update(fresh)
+        earned = sum(
+            0.5 + 0.5 * _within(amount, g, FUNDING_SCREEN_TOLERANCE)
+            for g in (to_number(rounds[i].get("amount_usd")) for i in fresh)
+            if g is not None
+        )
+        forms = _patterns(_item_forms(name, rounds[hits[0]] if hits else None))
+        supported = bool(amount) and any(
+            _mentions(t, forms)
+            and any(1 / FUNDING_BACKING_RATIO <= a / amount <= FUNDING_BACKING_RATIO for a in text_amounts(t))
+            for _, t in texts
+        )
+        violates = floor is not None and amount is not None and amount < floor
+        items.append(_Item(name, bool(fresh), supported, earned, violates))
+    return _evidence_list_score(items, min(len(rounds), FUNDING_SCREEN_MAX_LISTED))
+
+
+def _evidence_mna_screen(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
+    """A listed target is backed when one shown text names it and the acquirer the prompt names."""
+    targets = gold.get("targets")
+    if not isinstance(targets, list):
+        raise ValueError("mna_screen gold needs a 'targets' list")
+    if not isinstance(pred.get("targets"), list):
+        return GradeResult(0.0, {"error": "reply has no 'targets' list"}, "missing targets")
+    acquirer = task.company_patterns() or []
+    texts = task.shown.all()
+    taken: set[int] = set()
+    items = []
+    for name, _ in _screen_entries(pred, "targets", MNA_SCREEN_MAX_LISTED):
+        i = _match_index(name, targets, taken)
+        if i is not None:
+            taken.add(i)
+        forms = _patterns(_item_forms(name, targets[i] if i is not None else None))
+        supported = _backing(task.shown, texts, forms, [acquirer] if acquirer else [])
+        items.append(_Item(name, i is not None, supported, 1.0 if i is not None else 0.0))
+    return _evidence_list_score(items, min(len(targets), MNA_SCREEN_MAX_LISTED))
+
+
+def _team_words_shown(name: str, company: str, text: str) -> bool:
+    """Whether every word of the team name outside brackets, normalised as team_tech_norm does, is in ``text``."""
+    words = team_name_norm_tokens(_NORM_BRACKET.sub(" ", name), company)
+    return bool(words) and set(words) <= set(_norm_words(text))
+
+
+def _evidence_team_tech(
+    pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask, normalised: bool
+) -> GradeResult:
+    """A listed team is backed when a URL it cites was shown and that text names the technology, the company (or is a
+    posting a job-board call for it listed) and every word of the team's name; a second name for a gold team already
+    found counts as an extra."""
+    base = _grade_team_tech(pred, gold, normalised)
+    if base.error:
+        return base
+    yes, grey = gold["yes"], gold.get("grey") or []
+    company = str(gold.get("company") or "")
+    tech = _patterns(_item_forms(str(gold.get("tech") or ""))) if gold.get("tech") else []
+    company_p = task.company_patterns(company) or []
+    listed = _listed(pred, "teams")[:TEAM_MAX_LISTED]
+    names = [_item_name(item) for item in listed]
+    matched, _ = _team_matches(names, yes, company, normalised)
+    items = []
+    for pos, (item, name) in enumerate(zip(listed, names, strict=True)):
+        if not name:
+            continue
+        i = matched.get(pos)
+        grey_hit = i is None and any(
+            _team_match(name, g, company) or (normalised and team_name_norm_tier(name, g, company) is not None)
+            for g in grey
+        )
+        texts = task.shown.cited(_item_evidence_urls(item))
+        supported = any(_team_words_shown(name, company, t) for _, t in texts) and _backing(
+            task.shown, texts, tech, [], company_p
+        )
+        items.append(_Item(name, i is not None, supported, 1.0 if i is not None else 0.0, ignored=grey_hit))
+    return _evidence_list_score(items, min(len(yes), TEAM_MAX_LISTED))
+
+
+def _evidence_open_stack(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
+    """A listed product is backed when a URL it cites was shown, is not a documentation or integration page, and its
+    text names the product and the company; a grey product is not scored, and the prior rescaling does not apply."""
+    if not isinstance(gold.get("yes"), list):
+        raise ValueError("open_stack gold needs a 'yes' list")
+    if not isinstance(pred.get("technologies"), list):
+        return GradeResult(0.0, {"error": "reply has no 'technologies' list"}, "missing technologies")
+    yes, grey = gold["yes"], gold.get("grey") or []
+    company = task.company_patterns()
+    taken: set[int] = set()
+    items = []
+    for item in _listed(pred, "technologies"):
+        name = _item_name(item)
+        if not name:
+            continue
+        i = _match_index(name, yes, taken)
+        if i is not None:
+            taken.add(i)
+        entity = yes[i] if i is not None else next((g for g in grey if _entity_match(name, g)), None)
+        texts = task.shown.cited(_item_evidence_urls(item))
+        supported = _backing(task.shown, texts, _patterns(_item_forms(name, entity)), [], company)
+        ignored = i is None and entity is not None
+        items.append(_Item(name, i is not None, supported, 1.0 if i is not None else 0.0, ignored=ignored))
+    return _evidence_list_score(items, len(yes))
+
+
+def _evidence_subsidiary_v2(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
+    """subsidiary_tech_v2's 0.4 x named recall + 0.6 x uses F1, with a named subsidiary backed when a shown text names it
+    and the parent, and a "uses" backed when one names it and the technology; an unbacked one counts
+    EVIDENCE_UNSUPPORTED_CREDIT in each. Names gold does not hold or list as another child are extras."""
+    active = gold.get("active")
+    if not isinstance(active, list):
+        raise ValueError("subsidiary_tech_v2 gold needs an 'active' list")
+    if not isinstance(pred.get("subsidiaries"), list):
+        return GradeResult(0.0, {"error": "reply has no 'subsidiaries' list"}, "missing subsidiaries")
+    others = _names(gold.get("other_children"))
+    parent = task.company_patterns(str(gold.get("parent") or "")) or []
+    tech = _patterns(_item_forms(str(gold.get("tech") or "")))
+    texts = task.shown.all()
+    labels = [str(a.get("label", "")).strip().lower() for a in active]
+    taken: set[int] = set()
+    items = []
+    named = tp = 0.0
+    fp = tp_n = 0
+    for item in _listed(pred, "subsidiaries")[:SUBSIDIARY_V2_MAX_LISTED]:
+        name = _item_name(item)
+        if not name:
+            continue
+        i = _match_index(name, active, taken)
+        forms = _patterns(_item_forms(name, active[i] if i is not None else None))
+        supported = _backing(task.shown, texts, forms, [parent] if parent else [])
+        factor = 1.0 if supported else EVIDENCE_UNSUPPORTED_CREDIT
+        if i is None:
+            items.append(_Item(name, False, supported, ignored=_in(name, others)))
+            continue
+        taken.add(i)
+        named += factor
+        if to_bool(item.get("uses")) if isinstance(item, dict) else False:
+            if labels[i] == "yes":
+                tp_n += 1
+                tp += 1.0 if _backing(task.shown, texts, forms, [tech]) else EVIDENCE_UNSUPPORTED_CREDIT
+            elif labels[i] == "no":
+                fp += 1
+        items.append(_Item(name, True, supported, 1.0))
+    n_yes = min(sum(lab == "yes" for lab in labels), SUBSIDIARY_V2_MAX_LISTED)
+    precision = tp / (tp_n + fp) if tp_n + fp else (1.0 if not n_yes else 0.0)
+    recall = tp / n_yes if n_yes else 1.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    named_recall = named / min(len(active), SUBSIDIARY_V2_MAX_LISTED) if active else 1.0
+    return _evidence_list_score(items, len(active), quality=0.4 * named_recall + 0.6 * f1)
+
+
+def _hiring_figures(calls: list[BoardCall], entity: Any, window: tuple[str, str] | None) -> list[int]:
+    """The figures the episode's job-board calls for ``entity`` showed: each headline figure, and the number of
+    distinct postings listed, of those matching the keyword in the title, and of either inside the gold window."""
+    mine = [c for c in calls if any(_entity_match(n, entity) for n in c.names)]
+    if not mine:
+        return []
+    jobs = {url: (day, title) for c in mine for url, day, title in c.jobs}
+    sets = [list(jobs.values()), [j for j in jobs.values() if j[1]]]
+    if window:
+        sets += [[j for j in s if j[0] and window[0] <= j[0] <= window[1]] for s in list(sets)]
+    return sorted({f for c in mine for f in c.figures} | {len(s) for s in sets})
+
+
+def _evidence_hiring(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask, ranged: bool) -> GradeResult:
+    """Per company: 0 when no job-board call of the episode resolved that company's board, or the stated count is above
+    every figure those calls showed (with HIRING_FIGURE_TOLERANCE slack), else HIRING_BACKED_CREDIT + the rest x the
+    count credit. Order is gated as hiring_order_gate "near" gates it, with both counts also backed: score = order
+    weight x gated pair share + the rest x mean company credit; one count for every company scores 0."""
+    parts = _hiring_rank_parts(pred, gold, ranged)
+    if isinstance(parts, GradeResult):
+        return parts
+    pairs, agrees, credits, predicted, rows = parts
+    window = gold.get("window")
+    window = (str(window[0]), str(window[1])) if isinstance(window, list) and len(window) == 2 else None
+    backed = []
+    for c, p in zip(gold["counts"], predicted, strict=True):
+        figures = _hiring_figures(task.shown.board_calls, c, window)
+        top = max(figures, default=None)
+        backed.append(p is not None and top is not None and 0 <= p <= top + max(1.0, HIRING_FIGURE_TOLERANCE * top))
+    ladder = [
+        HIRING_BACKED_CREDIT + (1 - HIRING_BACKED_CREDIT) * cr if b else 0.0
+        for cr, b in zip(credits, backed, strict=True)
+    ]
+    gated = [
+        a and backed[hi] and backed[lo] and min(credits[hi], credits[lo]) >= HIRING_RANK_NEAR_CREDIT
+        for (hi, lo), a in zip(pairs, agrees, strict=True)
+    ]
+    order = sum(gated) / len(pairs) if pairs else None
+    company_part = sum(ladder) / len(ladder)
+    given = [p for p in predicted if p is not None]
+    if len(predicted) > 1 and len(given) == len(predicted) and len(set(given)) == 1:
+        score = 0.0
+    elif order is None:
+        score = company_part
+    else:
+        score = HIRING_RANK_ORDER_WEIGHT * order + (1 - HIRING_RANK_ORDER_WEIGHT) * company_part
+    rows = [
+        {**row, "credit": credits[i], "backed": backed[i], "evidence_credit": ladder[i]} for i, row in enumerate(rows)
+    ]
+    return GradeResult(
+        score,
+        {
+            "order": {
+                "gate": "near",
+                "agreement": order,
+                "pairs": len(pairs),
+                "agreeing": sum(agrees),
+                "gated": sum(gated),
+                "count_credit_mean": sum(credits) / len(credits),
+            },
+            "counts": rows,
+            "evidence": {
+                "listed": len(given),
+                "supported_items": sum(backed),
+                "unsupported_extras": 0,
+                "share": sum(backed) / len(backed),
+            },
+        },
+    )
+
+
+def _evidence_tech_presence(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
+    """tech_presence_v2_chance with a right label worth 1 only when a URL the reply cites was shown and its text names
+    the company (and, for "yes", the technology); otherwise EVIDENCE_UNSUPPORTED_CREDIT."""
+    base = _grade_tech_presence_v2_chance(pred, gold)
+    tech = gold.get("tech") or prompt_tech(task.prompt)
+    texts = task.shown.cited(cited_urls(pred))
+    company = task.company_patterns() or []
+    also = [_patterns(_item_forms(tech))] if tech and to_yes_no(pred.get("answer")) == "yes" else []
+    supported = bool(company) and _backing(task.shown, texts, company, also)
+    if base.score == 1.0 and not supported:
+        base.score = EVIDENCE_UNSUPPORTED_CREDIT
+    base.breakdown["evidence"] = {"listed": 1, "supported_items": int(supported), "share": float(supported)}
+    return base
+
+
+def _evidence_list_qualification(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
+    """list_qualification_v2_chance with a right label worth 1 only when a shown text names the company (and, for
+    "uses", the technology), else LQ_UNSUPPORTED_CREDIT; "unknown" 0.5 and a wrong label 0 as before."""
+    base = _grade_list_qualification_v2_chance(pred, gold)
+    if base.error:
+        return base
+    companies = gold["companies"]
+    tech = _patterns(_item_forms(str(gold.get("tech") or "")))
+    texts = task.shown.all()
+    supported_n = 0
+    for c in base.breakdown["companies"]:
+        if c["predicted"] != c["gold"]:
+            continue
+        entity = next(g for g in companies if _entity_label(g) == c["company"])
+        forms = _patterns(_item_forms(c["company"], entity))
+        also = [tech] if c["gold"] == "uses" else []
+        c["supported"] = _backing(task.shown, texts, forms, also)
+        supported_n += c["supported"]
+        c["credit"] = 1.0 if c["supported"] else LQ_UNSUPPORTED_CREDIT
+    per = base.breakdown["companies"]
+    rates = {
+        lab: sum(v) / len(v)
+        for lab in ("uses", "does_not_use")
+        if (v := [c["credit"] for c in per if c["gold"] == lab])
+    }
+    base.breakdown["class_rates"] = rates
+    if len(rates) == 2:
+        base.score = rates["uses"] + rates["does_not_use"] - 1.0
+    else:
+        base.score = 2 * (sum(c["credit"] for c in per) / len(per)) - 1.0 if per else 1.0
+    base.breakdown["evidence"] = {
+        "listed": len(per),
+        "supported_items": supported_n,
+        "share": supported_n / len(per) if per else 0.0,
+    }
+    return base
+
+
+# The rules evidence_credit "on" changes, each with its evidence grader; every other rule grades as it does under "off".
+EVIDENCE_RULES: dict[str, Callable[[dict[str, Any], dict[str, Any], _EvidenceTask], GradeResult]] = {
+    "funding_screen": _evidence_funding_screen,
+    "mna_screen": _evidence_mna_screen,
+    "team_tech": lambda p, g, t: _evidence_team_tech(p, g, t, normalised=False),
+    "team_tech_norm": lambda p, g, t: _evidence_team_tech(p, g, t, normalised=True),
+    "open_stack": _evidence_open_stack,
+    "open_stack_beyond_prior": _evidence_open_stack,
+    "open_stack_prior_if_wrong": _evidence_open_stack,
+    "open_stack_grounded": _evidence_open_stack,
+    "open_stack_grounded_prior": _evidence_open_stack,
+    "open_stack_grounded_named_prior": _evidence_open_stack,
+    "subsidiary_tech_v2": _evidence_subsidiary_v2,
+    "hiring_rank_tied": lambda p, g, t: _evidence_hiring(p, g, t, ranged=False),
+    "hiring_rank_range_tied": lambda p, g, t: _evidence_hiring(p, g, t, ranged=True),
+    "tech_presence_v2_chance": _evidence_tech_presence,
+    "list_qualification_v2_chance": _evidence_list_qualification,
+}
+
+
 @dataclass(frozen=True)
 class GradingRule:
     """``answer_keys`` are the keys that make a JSON object a reply under this rule, as the prompts name them; URL
@@ -2309,6 +2953,9 @@ def grade(
     shown_urls: list[str] | None = None,
     shown_texts: dict[str, list[str]] | None = None,
     hiring_order_gate: str = "off",
+    evidence_credit: str = "off",
+    evidence: EpisodeEvidence | None = None,
+    prompt: str | None = None,
 ) -> GradeResult:
     """Score ``predicted`` (the parsed answer, ``None`` on a parse failure) against ``gold`` under ``rule``; the score
     is clamped to ``[0, 1]`` (``[-1, 1]`` under a ``signed`` rule) and rounded to 6 places. A malformed prediction
@@ -2317,12 +2964,17 @@ def grade(
     ``ValueError`` without it. ``shown_texts``, the episode's evidence (:attr:`EpisodeEvidence.texts`), is read only
     by the rules in :data:`SHOWN_TEXT_RULES`, which raise ``ValueError`` without it. ``hiring_order_gate`` (one of
     :data:`HIRING_ORDER_GATES`) picks how the rules in :data:`HIRING_GATED_RULES` score order and leaves every other
-    rule alone. Raises ``ValueError`` for an unknown rule or a gold answer the rule cannot read, and ``TypeError`` for a
+    rule alone. ``evidence_credit`` "on" grades the rules in :data:`EVIDENCE_RULES` by what ``evidence``, the
+    episode's :class:`EpisodeEvidence`, backs, reading the company and the amount floor from ``prompt`` (the comment
+    above :data:`EVIDENCE_CREDIT_MODES` states the rule); those rules raise ``ValueError`` without ``evidence``, and
+    hiring order is gated "near" whatever ``hiring_order_gate`` says. Raises ``ValueError`` for an unknown rule or a gold answer the rule cannot read, and ``TypeError`` for a
     gold that is not a JSON object: those are dataset faults, not model errors."""
     if hiring_order_gate not in HIRING_ORDER_GATES:
         raise ValueError(
             f"hiring_order_gate must be one of {', '.join(HIRING_ORDER_GATES)}, got {hiring_order_gate!r}"
         )
+    if evidence_credit not in EVIDENCE_CREDIT_MODES:
+        raise ValueError(f"evidence_credit must be one of {', '.join(EVIDENCE_CREDIT_MODES)}, got {evidence_credit!r}")
     if rule not in GRADING_RULES:
         raise ValueError(f"unknown grading rule {rule!r}; known rules: {', '.join(sorted(GRADING_RULES))}")
     if isinstance(gold, str):
@@ -2332,7 +2984,11 @@ def grade(
     floor = -1.0 if GRADING_RULES[rule].signed else 0.0
     if not isinstance(predicted, dict):
         return GradeResult(floor, {}, "parse_failure" if predicted is None else "answer is not an object")
-    if rule in SHOWN_URL_RULES:
+    if evidence_credit == "on" and rule in EVIDENCE_RULES:
+        if evidence is None:
+            raise ValueError(f"evidence_credit on: {rule} needs the episode's evidence (evidence)")
+        result = EVIDENCE_RULES[rule](predicted, gold, _EvidenceTask(_Shown.build(evidence), prompt))
+    elif rule in SHOWN_URL_RULES:
         result = _grade_open_stack_grounded(predicted, gold, shown_urls, prior=SHOWN_URL_RULES[rule])
     elif rule in SHOWN_TEXT_RULES:
         result = _grade_open_stack_grounded_named(predicted, gold, shown_texts)

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Launches one gtm_grpo_onebox.py entrypoint on Modal after scanning the files it uploads for secrets, the way
 # hf_jobs/common.sh scans its stage: gtm_bench's publish scan over a copy of the staged checkout.
-#   bash run.sh <check|init|smoke|overfit|overfit8|overfit8h> [entrypoint flags...]
+#   bash run.sh <check|init|smoke|overfit|overfit8|overfit8h|overfit8e> [entrypoint flags...]
 # GTM_BENCH is the gtm_bench checkout (default ../../../../../../halo-gtm); its .venv-modal holds the Modal client.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 GTM_BENCH="${GTM_BENCH:-$(cd "$here/../../../../../../halo-gtm" && pwd)}"
 PY="$GTM_BENCH/.venv-modal/bin/python"
-kind="${1:?usage: run.sh <check|init|smoke|overfit|overfit8|overfit8h> [flags]}"
+kind="${1:?usage: run.sh <check|init|smoke|overfit|overfit8|overfit8h|overfit8e> [flags]}"
 shift
 stage="$(mktemp -d "${TMPDIR:-/tmp}/gtm-modal-stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -41,9 +41,9 @@ if [ "$kind" = overfit ]; then
   export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:3}"
   export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-250}"
 fi
-# overfit8 and overfit8h: 1 server + 4 trainer ranks (all 8 tasks x 8 samples a step), their 105 min cap plus
-# STOP_GRACE_MIN; the launcher's KIND_GPUS names the same GPUs for --print-plan.
-if [ "$kind" = overfit8 ] || [ "$kind" = overfit8h ]; then
+# overfit8, overfit8h and overfit8e: 1 server + 4 trainer ranks (all 8 tasks x 8 samples a step), their 105 min cap
+# plus STOP_GRACE_MIN; the launcher's KIND_GPUS names the same GPUs for --print-plan.
+if [ "$kind" = overfit8 ] || [ "$kind" = overfit8h ] || [ "$kind" = overfit8e ]; then
   export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
   export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-115}"
 fi

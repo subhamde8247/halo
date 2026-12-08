@@ -43,6 +43,8 @@ from halo.environments.tasks.gtm_research.context_budget import (
 from halo.environments.tasks.gtm_research.disk_cache import DiskCache
 from halo.environments.tasks.gtm_research.frozen_boards import FrozenBoards, is_frozen_answer
 from halo.environments.tasks.gtm_research.grading import (
+    EVIDENCE_CREDIT_MODES,
+    EVIDENCE_RULES,
     GRADING_RULES,
     HIRING_GATED_RULES,
     HIRING_ORDER_GATES,
@@ -201,6 +203,18 @@ def hiring_grade_parts(breakdown: dict[str, Any], gate: str) -> dict[str, Any]:
     }
 
 
+def evidence_grade_parts(breakdown: dict[str, Any]) -> dict[str, float]:
+    """The evidence parts of an evidence_credit grade kept with the episode: items listed, items a shown text backs,
+    extras gold does not hold that no shown text backs, and the evidence share term."""
+    evidence = breakdown.get("evidence") or {}
+    return {
+        "listed": float(evidence.get("listed") or 0),
+        "supported_items": float(evidence.get("supported_items") or 0),
+        "unsupported_extras": float(evidence.get("unsupported_extras") or 0),
+        "share": float(evidence.get("share") or 0.0),
+    }
+
+
 def tool_latency_metrics(latencies: dict[str, list[float]]) -> dict[str, float]:
     """One episode's tool time: the total always, the mean and slowest call and each tool's mean only when a call
     ran, so an episode without one does not pull the trainer's mean over episodes toward zero."""
@@ -320,6 +334,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         budget_wrap_up_frac: float = DEFAULT_BUDGET_WRAP_UP_FRAC,
         slice_by_task: bool = False,
         hiring_order_gate: str = "off",
+        evidence_credit: str = "off",
         **kwargs,
     ):
         """``tool_mode``: ``replay`` serves only recorded results (a miss answers "not in snapshot"), ``record`` calls
@@ -355,7 +370,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         ``hiring_order_gate``: how the ``hiring_rank_tied`` and ``hiring_rank_range_tied`` rules score order (grading's
         ``HIRING_ORDER_GATES``); ``off`` grades as gtm_bench does, ``near`` credits a rightly ordered pair only when both
         counts are near gold. Under either, a hiring episode logs ``episode/hiring_order`` and
-        ``episode/hiring_count_credit``."""
+        ``episode/hiring_count_credit``. ``evidence_credit``: ``off`` grades as gtm_bench does; ``on`` grades the rules
+        in grading's ``EVIDENCE_RULES`` by what the episode's own tool results back (hiring order gated ``near``), and
+        each such episode logs ``episode/supported_items``, ``episode/unsupported_extras`` and
+        ``episode/evidence_credit``."""
         owner = type(self).__name__
         if tool_mode not in TOOL_MODES:
             raise ValueError(f"{owner}: tool_mode must be one of {', '.join(TOOL_MODES)}, got {tool_mode!r}")
@@ -427,6 +445,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             raise ValueError(
                 f"{owner}: hiring_order_gate must be one of {', '.join(HIRING_ORDER_GATES)}, got {hiring_order_gate!r}"
             )
+        if evidence_credit not in EVIDENCE_CREDIT_MODES:
+            raise ValueError(
+                f"{owner}: evidence_credit must be one of {', '.join(EVIDENCE_CREDIT_MODES)}, got {evidence_credit!r}"
+            )
         if tool_call_timeout_s <= max(job_board_budget_s, fetch_deadline_s):
             raise ValueError(
                 f"{owner}: tool_call_timeout_s ({tool_call_timeout_s:g}) must exceed job_board_budget_s "
@@ -488,6 +510,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         self.budget_wrap_up_frac = float(budget_wrap_up_frac)
         self.slice_by_task = slice_by_task
         self.hiring_order_gate = hiring_order_gate
+        self.evidence_credit = evidence_credit
         self._tools: RecordedTools | None = None
         self._tools_lock = threading.Lock()
         self._info_lock = threading.Lock()
@@ -972,7 +995,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
                 f"{', '.join(sorted(GRADING_RULES))}. Add family (and grading_rule) to context_fields."
             )
         trajectory = super()._reset_single(prompt, context)
-        if rule in SHOWN_TEXT_RULES or rule in SHOWN_URL_RULES:
+        if rule in SHOWN_TEXT_RULES or rule in SHOWN_URL_RULES or self._grades_evidence(rule):
             trajectory.info[EVIDENCE_KEY] = EpisodeEvidence()
         block = context.get(ANSWER_FORMAT_BLOCK_COLUMN)
         system = episode_system_prompt(self.system_prompt, block)
@@ -999,6 +1022,15 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if row_as_of is not None and str(row_as_of).strip():
             trajectory.info[REWIND_AS_OF_KEY] = check_as_of(row_as_of, "the row's as_of")
         return trajectory
+
+    def _grades_evidence(self, rule: str) -> bool:
+        return self.evidence_credit == "on" and rule in EVIDENCE_RULES
+
+    @staticmethod
+    def _task_prompt(trajectory: Trajectory) -> str | None:
+        """The row's ask: the first user message."""
+        first = next((m for m in trajectory.messages if m.role == "user"), None)
+        return None if first is None else str(first.content)
 
     def _signed_grade(self, score: float) -> EpisodeGrade:
         """``EpisodeGrade`` takes an objective in ``[0, 1]``, so a signed rule's negative score rides in the
@@ -1030,9 +1062,15 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if gold is None:
             return self._null_answer_grade(trajectory)
         predicted, parse_error = parse_answer(trajectory.info.get("final_response"), rule)
-        shown = {}
+        shown: dict[str, Any] = {}
         if isinstance(evidence, EpisodeEvidence):
             shown = {"shown_texts": evidence.texts, "shown_urls": list(evidence.texts)}
+        if self._grades_evidence(rule):
+            shown |= {
+                "evidence_credit": "on",
+                "evidence": evidence if isinstance(evidence, EpisodeEvidence) else EpisodeEvidence(),
+                "prompt": self._task_prompt(trajectory),
+            }
         try:
             result = grade(rule, predicted, gold, **shown, hiring_order_gate=self.hiring_order_gate)
         except (ValueError, TypeError, KeyError) as exc:
@@ -1044,7 +1082,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             "grade_error": result.error,
         }
         if rule in HIRING_GATED_RULES:
-            trajectory.info[GRADE_KEY]["hiring"] = hiring_grade_parts(result.breakdown, self.hiring_order_gate)
+            gate = "near" if self._grades_evidence(rule) else self.hiring_order_gate
+            trajectory.info[GRADE_KEY]["hiring"] = hiring_grade_parts(result.breakdown, gate)
+        if self._grades_evidence(rule):
+            trajectory.info[GRADE_KEY]["evidence"] = evidence_grade_parts(result.breakdown)
         return self._signed_grade(result.score)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
@@ -1072,6 +1113,11 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if hiring:
             metrics["episode/hiring_order"] = hiring["order"]
             metrics["episode/hiring_count_credit"] = hiring["count_credit_mean"]
+        evidence = graded.get("evidence")
+        if evidence:
+            metrics["episode/supported_items"] = evidence["supported_items"]
+            metrics["episode/unsupported_extras"] = evidence["unsupported_extras"]
+            metrics["episode/evidence_credit"] = evidence["share"]
         if QUOTA_REMAINING_KEY in trajectory.info:
             metrics["episode/search_quota_remaining"] = float(trajectory.info[QUOTA_REMAINING_KEY])
         metrics.update(tool_latency_metrics(trajectory.info.get(TOOL_LATENCIES_KEY) or {}))

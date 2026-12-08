@@ -8,6 +8,7 @@ trainer on the rest, weight sync over NCCL on localhost.
     GTM_MODAL_GPUS=B300:3 GTM_MODAL_TIMEOUT_MIN=250 modal run gtm_grpo_onebox.py::overfit   # overfit32_v2, 1 server
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8  # all 8 tasks every step
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8h # 8 hiring tasks, near gate
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8e # overfit8, evidence credit
 
 The image is the PR #447 recipe of human-docs/modal.md ("Online and environmental GRPO"): Halo's Blackwell trainer
 image plus the vLLM image's packages in /opt/vllm-env and its patches, shim and gpt-oss parsers under /opt, started
@@ -103,11 +104,19 @@ OVERFIT8_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-resear
 OVERFIT8_HIRING_RECIPE = (
     "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-hiring-onebox.yaml"
 )
-KIND_RECIPES = {"overfit": OVERFIT_RECIPE, "overfit8": OVERFIT8_RECIPE, "overfit8h": OVERFIT8_HIRING_RECIPE}
+OVERFIT8_EVIDENCE_RECIPE = (
+    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-evidence-onebox.yaml"
+)
+KIND_RECIPES = {
+    "overfit": OVERFIT_RECIPE,
+    "overfit8": OVERFIT8_RECIPE,
+    "overfit8h": OVERFIT8_HIRING_RECIPE,
+    "overfit8e": OVERFIT8_EVIDENCE_RECIPE,
+}
 # Kinds whose every step must roll out every task of the dataset, by task count. TRL's RepeatSampler keeps only whole
 # chunks of per_device_train_batch_size x gradient_accumulation_steps x ranks / num_generations rows per pass, so the
 # chunk has to be the whole dataset.
-FULL_COVERAGE_TASKS = {"overfit8": 8, "overfit8h": 8}
+FULL_COVERAGE_TASKS = {"overfit8": 8, "overfit8h": 8, "overfit8e": 8}
 HTTP_PORT = 8000
 GROUP_PORT = 51216
 # The recipes pin eager attention for Hopper; Blackwell images carry FA4, which keeps gpt-oss's sinks.
@@ -117,6 +126,11 @@ DEFAULT_MAX_MODEL_LEN = 65536
 SMOKE_ROW_CAP = 65536
 SERVER_WAIT_MIN = 40
 LOG_SYNC_S = 180
+# The bucket upload the log sync runs in HF_SYNC_ENV: argv is the bucket, then (local file, path in the bucket) pairs.
+BUCKET_UPLOAD = (
+    "import sys; from huggingface_hub import HfApi; bucket, *pairs = sys.argv[1:]; "
+    "HfApi().batch_bucket_files(bucket, add=list(zip(pairs[::2], pairs[1::2])))"
+)
 WALL_CAP_EXIT = 124
 # The per-task slice slice_by_task stamps; its keys are task/<task_id>/<metric>.
 TASK_SLICE = "task"
@@ -314,7 +328,9 @@ class RunLogs:
     """The run's log folder on local disk, copied whole to the Volume and the runs bucket every LOG_SYNC_S seconds
     and at exit, in hf_jobs/trainer.sh's layout: train.log, metrics.log, trainer_gpu.csv, server_gpu.csv, config.yaml,
     init_check.log, plus server.log (server<i>.log past the first), gpu.csv (every GPU), preflight.txt, status.json
-    and, once a step logs task/<task_id>/* keys (slice_by_task), per_task_rewards.csv."""
+    and, once a step logs task/<task_id>/* keys (slice_by_task), per_task_rewards.csv. Each sync also uploads the
+    per-step completion parquets the trainer wrote under the Volume's checkpoints/completions that are new or changed
+    since the last sync, to completions/ in the bucket."""
 
     def __init__(self, name: str, servers: int) -> None:
         self.name = name
@@ -325,6 +341,8 @@ class RunLogs:
         self.on_volume.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        # (path, size, mtime) of each completion file the bucket already holds.
+        self._uploaded: set[tuple[str, int, float]] = set()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def path(self, name: str) -> Path:
@@ -365,22 +383,39 @@ class RunLogs:
             self.path("server_gpu.csv").write_text(header + "".join(server_rows))
             self.path("trainer_gpu.csv").write_text(header + "".join(trainer_rows))
 
+    def _new_completions(self) -> list[tuple[Path, str, tuple[str, int, float]]]:
+        """(file, path in the bucket, upload key) of each completion parquet not yet uploaded as it is now."""
+        root = self.on_volume / "checkpoints" / "completions"
+        out = []
+        for file in sorted(root.glob("completions_*/*.parquet")) if root.is_dir() else []:
+            stat = file.stat()
+            key = (str(file), stat.st_size, stat.st_mtime)
+            if key not in self._uploaded:
+                out.append((file, f"runs/{self.name}/completions/{file.parent.name}/{file.name}", key))
+        return out
+
     def sync(self) -> None:
         with self._lock:
             self._derive()
             files = sorted(p for p in self.local.iterdir() if p.is_file())
             for file in files:
                 shutil.copy2(file, self.on_volume / file.name)
+            completions = self._new_completions()
+            pairs = [(str(f), f"runs/{self.name}/{f.name}") for f in files]
+            pairs += [(str(f), remote) for f, remote, _ in completions]
             upload = [
-                f"{HF_SYNC_ENV}/bin/python", "-c",
-                "import sys; from huggingface_hub import HfApi; bucket, prefix, *paths = sys.argv[1:]; "
-                "HfApi().batch_bucket_files(bucket, add=[(p, prefix + '/' + p.rsplit('/', 1)[-1]) for p in paths])",
-                RUNS_BUCKET, f"runs/{self.name}", *map(str, files),
-            ]  # fmt: skip
+                f"{HF_SYNC_ENV}/bin/python",
+                "-c",
+                BUCKET_UPLOAD,
+                RUNS_BUCKET,
+                *(x for pair in pairs for x in pair),
+            ]
             try:
                 result = subprocess.run(upload, capture_output=True, text=True, timeout=300)
                 if result.returncode != 0:
                     logger.warning(f"log upload to {RUNS_BUCKET} failed: {result.stderr.strip()[-500:]}")
+                else:
+                    self._uploaded.update(key for _, _, key in completions)
             except subprocess.TimeoutExpired:
                 logger.warning(f"log upload to {RUNS_BUCKET} timed out")
 
@@ -667,7 +702,7 @@ def prefetch(recipe_text: str) -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 # On the launching machine
 
-KINDS = ("check", "init", "smoke", "overfit", "overfit8", "overfit8h")
+KINDS = ("check", "init", "smoke", "overfit", "overfit8", "overfit8h", "overfit8e")
 
 
 def build_plan(kind: str, wall_cap_min: int, max_model_len: int, expect_transport: str, extra: str) -> dict:
@@ -683,7 +718,7 @@ def build_plan(kind: str, wall_cap_min: int, max_model_len: int, expect_transpor
             "--eval_on_start=false",
             f"--max_train_row_tokens={SMOKE_ROW_CAP}",
         ]
-    if kind in ("smoke", "overfit", "overfit8", "overfit8h"):
+    if kind in ("smoke", "overfit", "overfit8", "overfit8h", "overfit8e"):
         overrides.append(BLACKWELL_ATTN)
     for item in shlex.split(extra):
         if not re.fullmatch(r"--[a-z0-9_.]+=\S+", item):
@@ -793,8 +828,8 @@ def log_plan(plan: dict) -> None:
             nproc, "<run>/config.yaml", f"/mnt/halo/runs/{plan['run_name']}/checkpoints", plan["overrides"]
         )
         lines.append(f"  CUDA_VISIBLE_DEVICES=<trainer GPUs> PYTHONPATH={CHECKOUT_COPY} {shlex.join(cmd)}")
-    lines.append(f"logs: hf://buckets/{RUNS_BUCKET}/runs/{plan['run_name']}/ every {LOG_SYNC_S} s and at exit; "
-                 f"Volume halo-runs /runs/{plan['run_name']}/ (checkpoints there only)")  # fmt: skip
+    lines.append(f"logs and per-step completions: hf://buckets/{RUNS_BUCKET}/runs/{plan['run_name']}/ every {LOG_SYNC_S} s "
+                 f"and at exit; Volume halo-runs /runs/{plan['run_name']}/ (checkpoints there only)")  # fmt: skip
     logger.info("\n".join(lines))
 
 
@@ -861,11 +896,22 @@ def overfit8h(
     launch(build_plan("overfit8h", wall_cap_min, max_model_len, "", extra), skip_prefetch)
 
 
-DEFAULT_CAPS = {"check": 30, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105}
+@app.local_entrypoint()
+def overfit8e(
+    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False
+) -> None:
+    """overfit8's tasks, layout and schedule graded with evidence_credit on and hiring_order_gate near (run.sh
+    overfit8e sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115 unless the shell does)."""
+    launch(build_plan("overfit8e", wall_cap_min, max_model_len, "", extra), skip_prefetch)
+
+
+DEFAULT_CAPS = {
+    "check": 30, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105, "overfit8e": 105,
+}  # fmt: skip
 # The GPUs and Modal timeout run.sh gives a kind when the shell sets no GTM_MODAL_GPUS or GTM_MODAL_TIMEOUT_MIN;
 # --print-plan uses them the same way.
-KIND_GPUS = {"overfit": "B300:3", "overfit8": "B300:5", "overfit8h": "B300:5"}
-KIND_TIMEOUT_MIN = {"overfit": 250, "overfit8": 115, "overfit8h": 115}
+KIND_GPUS = {"overfit": "B300:3", "overfit8": "B300:5", "overfit8h": "B300:5", "overfit8e": "B300:5"}
+KIND_TIMEOUT_MIN = {"overfit": 250, "overfit8": 115, "overfit8h": 115, "overfit8e": 115}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a run's plan offline; launch with `modal run`.")

@@ -46,12 +46,15 @@ def test_the_two_stages_name_the_shipped_recipes_and_steps(tmp_path):
     assert any(MIXED in line for line in mixed) and not any(TTFS in line for line in mixed)
     first, second = trainer_args(ttfs), trainer_args(mixed)
     assert "--max_steps=150" in first and not any(a.startswith("--init_adapter_from=") for a in first)
-    assert f"--init_adapter_from={tmp_path}/ttfs/checkpoint-150" in second
+    assert f"--init_adapter_from={tmp_path}/ttfs/checkpoints/checkpoint-150" in second
     assert "--max_steps=45" in second and "--max_steps=150" not in second
     for args in (first, second):
         assert "--nproc_per_node=4" in args and "--attn_implementation=flash_attention_4" in args
         assert "CUDA_VISIBLE_DEVICES=1,2,3,4" in args
         assert not any(a.startswith("--save_steps=") for a in args)
+    # The trainer refuses a non-empty output dir, and the stage folder holds the config and logs.
+    assert f"--output_dir={tmp_path}/ttfs/checkpoints" in first
+    assert f"--output_dir={tmp_path}/mixed/checkpoints" in second
     # A fresh server for each stage, stopped after it.
     for stage in (ttfs, mixed):
         assert sum("setsid" in line for line in stage) == 1 and stage[-1].startswith("kill -TERM")
@@ -68,8 +71,8 @@ def test_a_one_step_run_of_three_stages_saves_every_step_and_chains_the_warm_sta
     for args in (first, second, third):
         assert "--max_steps=1" in args and "--save_steps=1" in args
     assert not any(a.startswith("--init_adapter_from=") for a in first)
-    assert f"--init_adapter_from={tmp_path}/ttfs/checkpoint-1" in second
-    assert f"--init_adapter_from={tmp_path}/mixed/checkpoint-1" in third
+    assert f"--init_adapter_from={tmp_path}/ttfs/checkpoints/checkpoint-1" in second
+    assert f"--init_adapter_from={tmp_path}/mixed/checkpoints/checkpoint-1" in third
 
 
 def test_a_stage_longer_than_the_save_interval_keeps_the_recipes_saves(tmp_path):
@@ -78,7 +81,7 @@ def test_a_stage_longer_than_the_save_interval_keeps_the_recipes_saves(tmp_path)
     assert "--max_steps=7" in first and not any(a.startswith("--save_steps=") for a in first)
     assert "--max_steps=5" in second and not any(a.startswith("--save_steps=") for a in second)
     assert "--max_steps=4" in third and "--save_steps=4" in third
-    assert f"--init_adapter_from={tmp_path}/mixed/checkpoint-5" in third
+    assert f"--init_adapter_from={tmp_path}/mixed/checkpoints/checkpoint-5" in third
 
 
 @pytest.mark.parametrize("args", [("--stage1-steps", "0"), ("--stage2-steps", "x"), ("--stage3-steps", "-1")])

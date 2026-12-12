@@ -12,7 +12,7 @@ next stage warm-starts from it. full is for organisers who want the retrain in o
 Only LINKUP_PAUSE_API_KEY and HF_TOKEN reach the script: every other search or render key is dropped, so a run that
 needed one fails instead of quietly using it.
 Results: Volume halo-runs /runs/<run name>/ (the script's output dir: one folder a stage with config.yaml,
-server.log, train.log and checkpoints; train_from_scratch.log; status.json).
+server.log, train.log and checkpoints/checkpoint-N; train_from_scratch.log; status.json).
 """
 
 import argparse
@@ -105,7 +105,7 @@ def stage_report(out_dir: Path, name: str, minutes: dict[str, int]) -> dict | No
         "minutes": minutes.get(name),
         "checkpoints": {
             ckpt.name: sorted(f"{f.name} {f.stat().st_size}" for f in ckpt.iterdir() if f.is_file())
-            for ckpt in sorted(stage.glob("checkpoint-*"))
+            for ckpt in sorted(stage.glob("checkpoints/checkpoint-*"))
             if ckpt.is_dir()
         },
         "step_lines": [line for line in lines if STEP_LINE.search(line)][-5:],

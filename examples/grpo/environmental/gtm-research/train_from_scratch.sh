@@ -6,7 +6,7 @@
 #            families (config mixed_v1), 45 steps, with the mixed recipe (no discovery reward term)
 #   stage 3  optional, off by default: gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml warm-started from stage
 #            2's last checkpoint: config discovery_v1 with the discovery2 recipe's training-only penalties
-# The adapter to ship is <output dir>/mixed/checkpoint-45. Stage 3 is an experiment that is still running; enable it
+# The adapter to ship is <output dir>/mixed/checkpoints/checkpoint-45. Stage 3 is an experiment that is still running; enable it
 # with --stage3-steps 100 only if the write-up says the shipped adapter came from it.
 #
 #   bash examples/grpo/environmental/gtm-research/train_from_scratch.sh [--output-dir DIR]
@@ -176,14 +176,16 @@ step_overrides() {
 
 # Stops the script when stage $1's run left no finished checkpoint-$2 for the next stage or the ship.
 require_checkpoint() {
-  local checkpoint="$output_dir/$1/checkpoint-$2"
+  local checkpoint="$output_dir/$1/checkpoints/checkpoint-$2"
   if [ "$dry_run" = 0 ] && [ ! -f "$checkpoint/trainer_state.json" ]; then
     echo "$checkpoint has no trainer_state.json: stage $1 did not finish its step-$2 save" >&2
     exit 1
   fi
 }
 
-# One stage: write its config, start a fresh server on GPU 0, train on GPUs 1-4, stop the server.
+# One stage: write its config, start a fresh server on GPU 0, train on GPUs 1-4, stop the server. The trainer gets
+# <stage>/checkpoints as its output dir because it refuses a non-empty one, and the stage folder holds the config
+# and logs, as the launcher's run folder does.
 run_stage() {
   local name="$1" recipe="$2"; shift 2
   local started="$SECONDS"
@@ -194,7 +196,7 @@ run_stage() {
   local trainer_env=(env CUDA_VISIBLE_DEVICES=1,2,3,4 CUDA_DEVICE_MAX_CONNECTIONS=1
     "PYTHONPATH=$repo${PYTHONPATH:+:$PYTHONPATH}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
   local trainer_cmd=(torchrun --nproc_per_node=4 scripts/training/grpo/environmental.py "$config"
-    "--output_dir=$dir" --report_to=none --attn_implementation=flash_attention_4 "$@")
+    "--output_dir=$dir/checkpoints" --report_to=none --attn_implementation=flash_attention_4 "$@")
   local boards
   boards="$(sed -n 's/^  frozen_boards_repo: *\([^ #]*\).*/\1/p' "$repo/$recipe")"
 
@@ -226,13 +228,13 @@ step_overrides "$stage1_steps" "$stage1_recipe"
 run_stage ttfs "$stage1_recipe" "${steps_args[@]}"
 require_checkpoint ttfs "$stage1_steps"
 step_overrides "$stage2_steps" "$stage2_recipe"
-run_stage mixed "$stage2_recipe" "--init_adapter_from=$output_dir/ttfs/checkpoint-$stage1_steps" "${steps_args[@]}"
+run_stage mixed "$stage2_recipe" "--init_adapter_from=$output_dir/ttfs/checkpoints/checkpoint-$stage1_steps" "${steps_args[@]}"
 require_checkpoint mixed "$stage2_steps"
-last="mixed/checkpoint-$stage2_steps"
+last="mixed/checkpoints/checkpoint-$stage2_steps"
 if [ "$stage3_steps" -gt 0 ]; then
   step_overrides "$stage3_steps" "$stage3_recipe"
   run_stage discovery2 "$stage3_recipe" "--init_adapter_from=$output_dir/$last" "${steps_args[@]}"
   require_checkpoint discovery2 "$stage3_steps"
-  last="discovery2/checkpoint-$stage3_steps"
+  last="discovery2/checkpoints/checkpoint-$stage3_steps"
 fi
 [ "$dry_run" = 1 ] || echo "done: the last stage's adapter is $output_dir/$last"

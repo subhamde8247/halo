@@ -57,6 +57,13 @@ class ToolOutputLimits:
                 raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
 
 
+# fetch_page's offset, worded as gtm_bench's TOOL_SPECS word it; "more from offset" is how a shortened result shows it.
+FETCH_PAGE_OFFSET_DESCRIPTION = (
+    "Character offset to start reading from. Default 0. To read further into a long page, pass the previous "
+    "result's next_offset (a shortened earlier result shows it as 'more from offset N')."
+)
+
+
 # Parameter schemas exactly as gtm_bench's TOOL_SPECS declare them: snapshot keys read their property names.
 TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     WEB_SEARCH: {
@@ -79,7 +86,7 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "offset": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Character offset to start reading from. Default 0.",
+                "description": FETCH_PAGE_OFFSET_DESCRIPTION,
             },
             "render": {
                 "type": "boolean",
@@ -188,10 +195,29 @@ JOB_BOARD_FUNCTION_DESCRIPTION = (
 )
 
 
-def tool_parameters(tool_view: str, function_filter: bool = False) -> dict[str, dict[str, Any]]:
+# fetch_page's words with browser rendering off: the property stays, so call shapes and snapshot keys are unchanged, but
+# neither the description nor the render argument promises a browser load that never happens.
+FETCH_PAGE_RENDER_OFF_RENDER_DESCRIPTION = "Has no effect in this setup: there is no browser, so every fetch is plain."
+FETCH_PAGE_RENDER_OFF_SENTENCES = (
+    "There is no browser here: a page that needs JavaScript, blocks automated requests or is a PDF may come back "
+    "empty or as an error, and fetching the same url again will not help."
+)
+
+
+def _render_off_parameters(parameters: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    page = parameters[FETCH_PAGE]
+    render = {**page["properties"]["render"], "description": FETCH_PAGE_RENDER_OFF_RENDER_DESCRIPTION}
+    return {**parameters, FETCH_PAGE: {**page, "properties": {**page["properties"], "render": render}}}
+
+
+def tool_parameters(
+    tool_view: str, function_filter: bool = False, render_fallback: bool = True
+) -> dict[str, dict[str, Any]]:
     """The parameter schemas the model is shown: ``TOOL_PARAMETERS`` under v1; under v2 search_job_board's reworded
-    and joined by ``page_size`` and ``match``, and by ``function`` when ``function_filter``. Snapshot keys always read
-    ``TOOL_PARAMETERS``."""
+    and joined by ``page_size`` and ``match``, and by ``function`` when ``function_filter``. ``render_fallback`` false
+    describes fetch_page's ``render`` as having no effect. Snapshot keys always read ``TOOL_PARAMETERS``."""
+    if not render_fallback:
+        return _render_off_parameters(tool_parameters(tool_view, function_filter))
     if tool_view == "v1":
         return TOOL_PARAMETERS
     board = TOOL_PARAMETERS[SEARCH_JOB_BOARD]
@@ -209,19 +235,32 @@ def tool_parameters(tool_view: str, function_filter: bool = False) -> dict[str, 
 
 
 def tool_descriptions(
-    limits: ToolOutputLimits, tool_view: str = "v1", function_filter: bool = False
+    limits: ToolOutputLimits, tool_view: str = "v1", function_filter: bool = False, render_fallback: bool = True
 ) -> dict[str, str]:
-    """gtm_bench's descriptions with the sizes the model actually reads; v2 rewords search_job_board's, and
-    ``function_filter`` adds what its ``function`` argument returns."""
+    """gtm_bench's descriptions with the sizes the model actually reads; v2 rewords search_job_board's,
+    ``function_filter`` adds what its ``function`` argument returns, and ``render_fallback`` false ends fetch_page's
+    with :data:`FETCH_PAGE_RENDER_OFF_SENTENCES` in place of the browser load, and names no PDF reading, since a PDF's
+    text comes only from a render."""
+    reads = (
+        f"a web page, PDF or JSON document over http(s) and return its main text (a PDF's first {MAX_PDF_PAGES} "
+        "pages; JSON pretty-printed)"
+        if render_fallback
+        else "a web page or JSON document over http(s) and return its main text (JSON pretty-printed)"
+    )
+    fetch_head = (
+        f"Fetch {reads}, {limits.page_chars} characters at a time from offset. If next_offset is not null, call "
+        "again with that offset to read further. It cannot search within a page, and fetching the same url and "
+        "offset again returns the same text. "
+    )
+    fetch_tail = (
+        "A page that comes back blocked, empty or as a JavaScript shell is loaded in a browser automatically and "
+        "marked auto_rendered; render=true forces the browser load."
+        if render_fallback
+        else FETCH_PAGE_RENDER_OFF_SENTENCES
+    )
     descriptions = {
         WEB_SEARCH: "Search the web. Returns up to max_results results, each with title, url and snippet.",
-        FETCH_PAGE: (
-            f"Fetch a web page, PDF or JSON document over http(s) and return its main text (a PDF's first "
-            f"{MAX_PDF_PAGES} pages; JSON pretty-printed), {limits.page_chars} characters at a time. If next_offset "
-            "is not null, call again with that offset to read further. A page that comes back blocked, empty or as "
-            "a JavaScript shell is loaded in a browser automatically and marked auto_rendered; render=true forces "
-            "the browser load."
-        ),
+        FETCH_PAGE: fetch_head + fetch_tail,
         SEARCH_JOB_BOARD: (
             "Find a company's public job board (Greenhouse, Lever, Ashby, SmartRecruiters or Workday) and search its "
             "open jobs. Pass the company's name or domain; the tool finds the board and returns which board it used "

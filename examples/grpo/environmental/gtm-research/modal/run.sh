@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Launches one gtm_grpo_onebox.py entrypoint on Modal after scanning the files it uploads for secrets, the way
 # hf_jobs/common.sh scans its stage: gtm_bench's publish scan over a copy of the staged checkout.
-#   bash run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main> [entrypoint flags...]
+#   bash run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery_eval> [entrypoint flags...]
 # GTM_BENCH is the gtm_bench checkout (default ../../../../../../halo-gtm); its .venv-modal holds the Modal client.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 GTM_BENCH="${GTM_BENCH:-$(cd "$here/../../../../../../halo-gtm" && pwd)}"
 PY="$GTM_BENCH/.venv-modal/bin/python"
-kind="${1:?usage: run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main> [flags]}"
+kind="${1:?usage: run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery_eval> [flags]}"
 shift
 stage="$(mktemp -d "${TMPDIR:-/tmp}/gtm-modal-stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -67,5 +67,51 @@ fi
 if [ "$kind" = main ]; then
   export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
   export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-610}"
+fi
+# ttfs_eval: 1 server + 1 trainer rank, the tt_fs_v3 eval at step 0 and no training step, its 90 min cap plus
+# STOP_GRACE_MIN, and 64 CPU cores for the start of its 96 environment actors (16 for every other kind).
+if [ "$kind" = ttfs_eval ]; then
+  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:2}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-100}"
+  export GTM_MODAL_CPUS="${GTM_MODAL_CPUS:-64}"
+fi
+# main_eval: ttfs_eval's layout on the main_arm test split (411 episodes, about twice ttfs_eval's 198), its 120 min
+# cap plus STOP_GRACE_MIN, and 64 CPU cores like ttfs_eval.
+if [ "$kind" = main_eval ]; then
+  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:2}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-130}"
+  export GTM_MODAL_CPUS="${GTM_MODAL_CPUS:-64}"
+fi
+# ttfs: the main arm's layout on tt_fs_v3, sized for stage 1 (--extra=--max_steps=20): its 100 min cap plus
+# STOP_GRACE_MIN. Steps 20 to 50 need GTM_MODAL_TIMEOUT_MIN=150 with --wall-cap-min=140.
+if [ "$kind" = ttfs ]; then
+  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-110}"
+fi
+# mixed: ttfs's layout on mixed_v1, 50 steps at 30 turns, about 300 s a step plus startup: its 280 min cap plus
+# STOP_GRACE_MIN.
+if [ "$kind" = mixed ]; then
+  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-290}"
+fi
+# mixed_eval: main_eval's layout on the mixed_v1 test split (507 episodes at 30 turns, three rounds), its 150 min cap
+# plus STOP_GRACE_MIN, and 64 CPU cores like the other eval kinds.
+if [ "$kind" = mixed_eval ]; then
+  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:2}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-160}"
+  export GTM_MODAL_CPUS="${GTM_MODAL_CPUS:-64}"
+fi
+# discovery: mixed's layout on discovery_v1, 150 steps at 30 turns, about 300 s a step plus startup: its 780 min cap
+# plus STOP_GRACE_MIN.
+if [ "$kind" = discovery ]; then
+  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-790}"
+fi
+# discovery_eval: mixed_eval's layout on the discovery_v1 test split (223 tasks x 3 = 669 episodes, four rounds), its
+# 200 min cap plus STOP_GRACE_MIN, and 64 CPU cores like the other eval kinds.
+if [ "$kind" = discovery_eval ]; then
+  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:2}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-210}"
+  export GTM_MODAL_CPUS="${GTM_MODAL_CPUS:-64}"
 fi
 cd "$here" && exec "$PY" -m modal run "gtm_grpo_onebox.py::$kind" "$@"

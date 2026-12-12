@@ -8,6 +8,7 @@ from trl import SFTConfig
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.mtp import MtpAcceptanceGate
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
+from halo.checkpoint.parallel.adapters import warm_start_adapters
 from halo.config_validation import reject_non_default_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
@@ -99,6 +100,22 @@ def _reject_empty_split(dataset, split: str, max_length: int) -> None:
             f"every conversation exceeded max_length={max_length}. Increase max_length (e.g. for long "
             f"agent/tool traces) or use a dataset with shorter conversations."
         )
+
+
+def _warm_start_adapters(trainer, init_adapter_from: str | None, resume_checkpoint: str | None, is_cp_mode: bool):
+    """COLLECTIVE. Load ``init_adapter_from``'s adapters into the built trainer's model before the first step, as the
+    environmental GRPO trainer does. A resume takes its own checkpoint's adapters instead, so relaunching a
+    warm-started run's config with ``resume_from_checkpoint`` continues it."""
+    if not init_adapter_from:
+        return
+    if resume_checkpoint:
+        if is_global_main_process():
+            logger.info(
+                f"init_adapter_from={init_adapter_from} is ignored: resuming from {resume_checkpoint}, whose adapters "
+                f"carry this run's training."
+            )
+        return
+    warm_start_adapters(init_adapter_from, trainer.model, is_cp_mode=is_cp_mode)
 
 
 def _prepare_tree_rows(ds, args, sft_config, tokenizer, hf_config, generation_config, **processor_kwargs):
@@ -534,6 +551,7 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    _warm_start_adapters(trainer, args.init_adapter_from, context.resume_checkpoint, parallelism_config.is_cp_mode)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

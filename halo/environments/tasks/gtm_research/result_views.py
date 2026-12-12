@@ -2,6 +2,8 @@
 jobs a page), so they stay interchangeable with harness snapshots; the view trims each result to ``ToolOutputLimits``
 before the model sees it."""
 
+import json
+from collections.abc import Callable
 from typing import Any
 
 from halo.environments.tasks.gtm_research.tool_schemas import (
@@ -104,6 +106,68 @@ def cut_job_snippets(result: dict[str, Any], limits: ToolOutputLimits) -> dict[s
         for job in jobs
     ]
     return {**result, "jobs": cut}
+
+
+def _json_chars(value: dict[str, Any]) -> int:
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def _with_note(result: dict[str, Any], note: str, **fields: Any) -> dict[str, Any]:
+    old = result.get("note")
+    return {**result, "note": f"{old}; {note}" if old else note, **fields}
+
+
+def _snippets_cut_to(jobs: list[Any], chars: int) -> list[Any]:
+    return [
+        {**job, "snippet": _cut(job["snippet"], chars) if chars else ""}
+        if isinstance(job, dict) and isinstance(job.get("snippet"), str)
+        else job
+        for job in jobs
+    ]
+
+
+def _largest_fitting(low: int, high: int, fits: Callable[[int], bool]) -> int:
+    """The largest n in ``low..high`` with ``fits(n)``, for a ``fits`` true up to some n and false past it; ``low``
+    when none fits."""
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fits(mid):
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
+def fit_job_board_page(result: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    """A search_job_board result whose JSON is longer than ``max_chars`` (0 = no cap), made to fit whole: every
+    listed job's snippet cut to one length, the longest that fits, and the note says so; when even empty snippets do
+    not fit, jobs are dropped from the end of the page, and ``jobs_left_off`` and ``page_size_that_fits`` say how many
+    and which page_size lists a whole page. Every other field of a job stays. A result that fits passes unchanged."""
+    jobs = result.get("jobs")
+    if not max_chars or not isinstance(jobs, list) or _json_chars(result) <= max_chars:
+        return result
+
+    def shortened(chars: int) -> dict[str, Any]:
+        note = f"snippets shortened to {chars} characters so the whole page fits in one result"
+        return _with_note(result, note, jobs=_snippets_cut_to(jobs, chars))
+
+    longest = max(
+        (len(j["snippet"]) for j in jobs if isinstance(j, dict) and isinstance(j.get("snippet"), str)), default=0
+    )
+    if _json_chars(shortened(0)) <= max_chars:
+        chars = _largest_fitting(0, longest, lambda n: _json_chars(shortened(n)) <= max_chars)
+        return shortened(chars)
+    bare = _snippets_cut_to(jobs, 0)
+
+    def kept(n: int) -> dict[str, Any]:
+        left_off, fits = len(jobs) - n, max(1, n)
+        note = (
+            f"snippets emptied and the last {left_off} of this page's {len(jobs)} jobs left off so the result fits; "
+            f"page_size {fits} lists a whole page"
+        )
+        return _with_note(result, note, jobs=bare[:n], jobs_left_off=left_off, page_size_that_fits=fits)
+
+    return kept(_largest_fitting(0, len(jobs), lambda n: _json_chars(kept(n)) <= max_chars))
 
 
 def max_results_note(args: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:

@@ -1,6 +1,7 @@
-"""gtm_bench's context shaping (``gtm_bench/context_budget.py``), stub text and budget rule unchanged: tool results
-older than the last ``keep`` become a short stub, and a request's estimated tokens decide the wrap-up notice and the
-early answer turn. Every function is pure, so the trainer's re-render of a prefix reproduces the prompt it sampled."""
+"""gtm_bench's context shaping (``gtm_bench/context_budget.py``), budget rule unchanged: tool results older than the
+last ``keep`` become a short stub, and a request's estimated tokens decide the wrap-up notice and the early answer
+turn. The stub text is gtm_bench's, except that a search_job_board stub also keeps its listed jobs' titles and urls
+unless ``job_urls`` is 0. Every function is pure, so the trainer's re-render of a prefix reproduces the prompt it sampled."""
 
 import json
 import math
@@ -9,6 +10,7 @@ from dataclasses import replace
 from typing import Any, Literal
 
 from halo.environments.episodes.messages import Message
+from halo.environments.tasks.gtm_research.tool_schemas import MAX_PAGE_SIZE
 
 ELIDED_RESULT_PREFIX = "[earlier result shortened]"
 DEFAULT_ELIDED_RESULT_CHARS = 200
@@ -19,6 +21,14 @@ CHARS_PER_TOKEN = 3.5
 NOTICE_KEY = "notice"
 # Characters of an error text or of an unknown tool's raw arguments a stub keeps.
 STUB_DETAIL_CHARS = 120
+# Listed jobs whose title and url a search_job_board stub keeps, so a hiring answer can still cite postings it found
+# without searching the board again; one page lists at most MAX_PAGE_SIZE, so this keeps a whole page. 0 is the stub
+# without them, as gtm_bench writes it.
+DEFAULT_ELIDED_JOB_URLS = MAX_PAGE_SIZE
+# Characters of a listed job's title the stub keeps, and of the whole job list, so a page of long Workday urls still
+# makes a short stub.
+STUB_JOB_TITLE_CHARS = 80
+STUB_JOB_LIST_CHARS = 4000
 
 BudgetAction = Literal["wrap_up", "answer"]
 
@@ -89,14 +99,53 @@ def _size_and_text(content: str) -> tuple[str, str, str | None]:
     return f"{len(content)} chars", content, notice
 
 
-def elided_result(name: str, arguments: Any, content: str, head_chars: int = DEFAULT_ELIDED_RESULT_CHARS) -> str:
+def _job_list(content: str, job_urls: int) -> str:
+    """A search_job_board result's first ``job_urls`` listed jobs that carry a url, one ``- title: url`` line each,
+    stopping before the list passes ``STUB_JOB_LIST_CHARS``; empty when the result lists none."""
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return ""
+    jobs = payload.get("jobs") if isinstance(payload, dict) and not payload.get("error") else None
+    if not isinstance(jobs, list):
+        return ""
+    linked = [j for j in jobs if isinstance(j, dict) and isinstance(j.get("url"), str) and j["url"]]
+    lines: list[str] = []
+    used = 0
+    for job in linked[:job_urls]:
+        title = " ".join(str(job.get("title") or "").split())
+        if len(title) > STUB_JOB_TITLE_CHARS:
+            title = title[:STUB_JOB_TITLE_CHARS] + "…"
+        line = f"- {title}: {job['url']}" if title else f"- {job['url']}"
+        if used + len(line) + 1 > STUB_JOB_LIST_CHARS:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if not lines:
+        return ""
+    out = "\nListed jobs:\n" + "\n".join(lines)
+    if len(linked) > len(lines):
+        out += f"\n({len(linked) - len(lines)} more listed jobs not kept)"
+    return out
+
+
+def elided_result(
+    name: str,
+    arguments: Any,
+    content: str,
+    head_chars: int = DEFAULT_ELIDED_RESULT_CHARS,
+    job_urls: int = DEFAULT_ELIDED_JOB_URLS,
+) -> str:
     """The stub an old tool result becomes: tool, key argument, what it held, its first ``head_chars`` characters
-    (whitespace collapsed) and any notice it carried."""
+    (whitespace collapsed), for search_job_board the title and url of up to ``job_urls`` listed jobs (0 = none, as
+    gtm_bench's stub), and any notice it carried."""
     size, text, notice = _size_and_text(content)
     out = f"{ELIDED_RESULT_PREFIX} {name} {key_argument(name, arguments)}: {size}."
     head = " ".join(text.split())
     if head_chars > 0 and head:
         out += f" First lines: {head[:head_chars]}" + ("…" if len(head) > head_chars else "")
+    if name == "search_job_board" and job_urls > 0:
+        out += _job_list(content, job_urls)
     if notice:
         out += f"\n{NOTICE_KEY}: {notice}"
     return out
@@ -111,10 +160,13 @@ def elided_indices(messages: Sequence[Message], keep: int | None) -> list[int]:
 
 
 def elide_tool_results(
-    messages: Sequence[Message], keep: int | None, head_chars: int = DEFAULT_ELIDED_RESULT_CHARS
+    messages: Sequence[Message],
+    keep: int | None,
+    head_chars: int = DEFAULT_ELIDED_RESULT_CHARS,
+    job_urls: int = DEFAULT_ELIDED_JOB_URLS,
 ) -> list[Message]:
-    """``messages`` with each tool result older than the last ``keep`` replaced by a copy holding its stub; no input
-    message changes, and every other message is passed through as is."""
+    """``messages`` with each tool result older than the last ``keep`` replaced by a copy holding its stub
+    (:func:`elided_result`); no input message changes, and every other message is passed through as is."""
     old = elided_indices(messages, keep)
     if not old:
         return list(messages)
@@ -127,7 +179,7 @@ def elide_tool_results(
     for i in old:
         m = messages[i]
         name, arguments = calls.get(m.tool_call_id, (m.name or "tool", "{}"))
-        out[i] = replace(m, content=elided_result(name, arguments, m.content or "", head_chars))
+        out[i] = replace(m, content=elided_result(name, arguments, m.content or "", head_chars, job_urls))
     return out
 
 

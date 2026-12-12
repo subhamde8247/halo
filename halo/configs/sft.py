@@ -336,9 +336,21 @@ class SFTScriptArguments(
             "Requires train_on_completions_only=True."
         },
     )
+    init_adapter_from: str | None = field(
+        default=None,
+        metadata={
+            "help": "A checkpoint-N directory of an earlier adapter run (SFT or GRPO) whose LoRA adapters (attention "
+            "and expert) this run starts from, loaded after the model is built and before the first step. Only the "
+            "adapters load: step count, optimizer, LR schedule and data position start fresh. The adapter targets, "
+            "rank, scaling and expert-parallel width must match, or the load refuses before training. Ignored, with "
+            "a log line, when resume_from_checkpoint resumes this run's own checkpoint."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        if self.init_adapter_from is not None:
+            require_text(type(self).__name__, init_adapter_from=self.init_adapter_from)
         if self.token_sources is None:
             return
         if self.train_on_completions_only:

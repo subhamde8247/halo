@@ -25,6 +25,9 @@ _ROLLOUT_OWNED_SAMPLING_KNOBS = ("top_p", "top_k", "min_p", "repetition_penalty"
 # The TRL vllm_importance_sampling_mode that names the environmental correction (each token's ratio truncated
 # from above); it and TRL's default pass.
 _ENV_IS_MODE = "token_truncate"
+# The eval metric names the no-grad recompute and the loss forward write (TRL's loss-time metrics, the importance
+# sampling and log-prob diagnostics), which an eval under eval_skip_scoring_forward never logs.
+UNSCORED_EVAL_METRIC_PREFIXES = ("entropy", "kl", "clip_ratio/", "policy_loss", "sampling/", "logps/")
 
 
 def reject_unverified_carried_reasoning(env, rollout_backend: str) -> None:
@@ -88,6 +91,27 @@ def reject_straddling_eval_groups(args, async_config, num_generations_eval: int)
         # Accelerate's shard yields a round only once every rank holds a full batch; a round wider
         # than the split's share leaves fewer batches than ranks and an eval that scores nothing.
         raise ValueError("eval_rollout_batch_size needs dataloader_drop_last=false: a dropped tail is the whole eval.")
+
+
+def reject_unscored_eval_reads(args, async_config) -> None:
+    """``eval_skip_scoring_forward`` leaves ``eval_loss`` at 0 and logs none of the metrics the scoring forwards write,
+    so it is inert without an evaluation and wrong beside a best-model metric they produce. HF sets that metric to
+    ``loss`` under ``load_best_model_at_end`` and the plateau schedulers, so one check covers them."""
+    if not async_config.eval_skip_scoring_forward:
+        return
+    if not uses_evaluation(args):
+        raise ValueError(
+            "eval_skip_scoring_forward is set but this run never evaluates (eval_strategy 'no' and eval_on_start "
+            "off), so nothing reads it. Remove it, or turn evaluation on."
+        )
+    metric = (args.metric_for_best_model or "").removeprefix("eval_")
+    if metric and (metric == "loss" or metric.startswith(UNSCORED_EVAL_METRIC_PREFIXES)):
+        raise ValueError(
+            f"eval_skip_scoring_forward runs no eval forward, so eval_{metric} is never measured (eval_loss reads 0), "
+            f"but metric_for_best_model ({args.metric_for_best_model!r}; load_best_model_at_end and the plateau "
+            "schedulers default it to 'loss') selects on it. Select on a rollout metric such as eval_reward, or turn "
+            "the skip off."
+        )
 
 
 def reject_answerless_datasets(env, train_dataset, eval_dataset) -> None:

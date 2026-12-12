@@ -8,7 +8,7 @@ import json
 import math
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -216,6 +216,13 @@ _ALIASES = {
     "zoho": "zoho crm",
     "oci": "oracle cloud",
     "oracle cloud infrastructure": "oracle cloud",
+}
+# Shorter names job postings write for a gold technology, keyed by its normalised name; only team_tech's backing check
+# reads them, so a reply's product names match as before in every rule. "Power BI" also matches "PowerBI". A vendor-free
+# word too generic to name the product, such as a bare "BI", is never one.
+_TEAM_TECH_SHORT_FORMS = {
+    "apache kafka": ("Kafka",),
+    "microsoft power bi": ("Power BI",),
 }
 
 
@@ -1872,19 +1879,44 @@ def _texts_without_urls(value: Any) -> list[str]:
 _BOARD_URL = re.compile(r'"board":\s*\{[^{}]*?"url":\s*"([^"]+)"')
 # matched_function is the opt-in function filter's count (job_board_view), a figure shown for the company like the rest.
 _BOARD_FIGURE = re.compile(r'"(matched_any|matched_title|matched_function|matched|total_jobs|count)":\s*(\d+)')
+# The counts a search_job_board result gives for its own query, which count_near_shown reads (total_jobs counts the
+# whole board, and the per-department and per-team "count" fields split it).
+_QUERY_FIGURE = re.compile(r'"(matched_any|matched_title|matched_function|matched)":\s*(\d+)')
+# search_job_board arguments that change the page or the listing order but not which jobs the query matches.
+_PAGING_ARGS = ("page", "page_size", "match")
 _BOARD_JOB = re.compile(r'\{\s*"title":(.*?)"url":\s*"([^"]+)"', re.DOTALL)
 _JOB_PUBLISHED = re.compile(r'"published":\s*"(\d{4}-\d{2}-\d{2})')
+# The JSON string a listed job's "title" field holds, at the start of the body _BOARD_JOB captures after "title":.
+_JOB_TITLE = re.compile(r'\s*("(?:[^"\\]|\\.)*")')
+_JSON_STRING = r'"((?:[^"\\]|\\.)*)"'
+_DEPARTMENT_LABEL = re.compile(r'"board_department_label":\s*' + _JSON_STRING)
+_DEPARTMENT_COUNTS = re.compile(r'"by_board_department_label":\s*\[(.*?)\]', re.DOTALL)
+_COUNT_NAME = re.compile(r'"name":\s*' + _JSON_STRING)
 
 
 @dataclass
 class BoardCall:
     """One search_job_board call that resolved a board: the names it was asked and answered under, every figure it
-    returned (match totals and per-department or per-team counts) and each posting it listed as (url, published day or
-    "", title matched the keyword)."""
+    returned (match totals and per-department or per-team counts), each posting it listed as (url, published day or
+    "", title matched the keyword), each listed posting's url -> its title, the board department labels it showed,
+    its match totals by field name (``query_counts``) and its arguments without the paging ones (``query``), which
+    tells two queries apart."""
 
     names: list[str]
     figures: list[int]
     jobs: list[tuple[str, str, bool]]
+    titles: dict[str, str] = field(default_factory=dict)
+    department_labels: list[str] = field(default_factory=list)
+    query_counts: dict[str, int] = field(default_factory=dict)
+    query: str = ""
+
+
+def _json_string(body: str) -> str:
+    """The text of a JSON string literal's body; the body as written when its escapes do not read."""
+    try:
+        return json.loads(f'"{body}"')
+    except ValueError:
+        return body
 
 
 def _board_call(args: dict[str, Any], content: Any) -> BoardCall | None:
@@ -1899,24 +1931,46 @@ def _board_call(args: dict[str, Any], content: Any) -> BoardCall | None:
     names += re.findall(r'"company":\s*"([^"]+)"', head)[:1]
     names.append(board.group(1).rstrip("/").rsplit("/", 1)[-1])
     jobs = []
+    titles = {}
     for body, url in _BOARD_JOB.findall(raw):
         published = _JOB_PUBLISHED.search(body)
         jobs.append((url, published.group(1) if published else "", '"title_match": true' in body))
-    return BoardCall(names, [int(v) for _, v in _BOARD_FIGURE.findall(raw)], jobs)
+        title = _JOB_TITLE.match(body)
+        if title:
+            titles[url] = json.loads(title.group(1))
+    labels = _DEPARTMENT_LABEL.findall(raw) + [
+        name for block in _DEPARTMENT_COUNTS.findall(raw) for name in _COUNT_NAME.findall(block)
+    ]
+    department_labels = list(dict.fromkeys(_json_string(label) for label in labels))
+    query_counts: dict[str, int] = {}
+    for key, value in _QUERY_FIGURE.findall(raw):
+        query_counts.setdefault(key, int(value))
+    query = json.dumps({k: v for k, v in args.items() if k not in _PAGING_ARGS}, sort_keys=True, default=str)
+    return BoardCall(
+        names,
+        [int(v) for _, v in _BOARD_FIGURE.findall(raw)],
+        jobs,
+        titles,
+        department_labels,
+        query_counts,
+        query,
+    )
 
 
 @dataclass
 class EpisodeEvidence:
     """What one episode's tool results showed the model. ``texts`` maps each URL as a tool gave it to the texts the
     model received for it (:data:`ShownTexts`); the text kept is capped at ``max_chars`` per episode. ``board_calls``
-    holds each search_job_board call that resolved a board, and ``url_company`` each posting URL it listed -> the
-    company the call asked for: grade's ``evidence_credit`` reads both."""
+    holds each search_job_board call that resolved a board, ``url_company`` each posting URL it listed -> the
+    company the call asked for, and ``url_title`` each posting URL -> its job title, from a job-board listing or a
+    fetched posting: grade's ``evidence_credit`` reads all three."""
 
     texts: ShownTexts = field(default_factory=dict)
     max_chars: int = EVIDENCE_MAX_CHARS
     chars: int = 0
     board_calls: list[BoardCall] = field(default_factory=list)
     url_company: dict[str, str] = field(default_factory=dict)
+    url_title: dict[str, str] = field(default_factory=dict)
 
     def add(self, url: Any, text: str) -> None:
         if not isinstance(url, str) or not url.startswith("http"):
@@ -1939,8 +1993,13 @@ class EpisodeEvidence:
                 if "content" not in result:
                     return
                 text = "\n".join(_texts_without_urls(result))
+                title = result.get("title")
+                # A posting page as the job-board tools write it opens with its title line.
+                posting = isinstance(title, str) and str(result["content"]).startswith(f"Title: {title}")
                 for url in dict.fromkeys([args.get("url"), result.get("url"), result.get("final_url")]):
                     self.add(url, text)
+                    if posting and isinstance(url, str):
+                        self.url_title.setdefault(shown_url_key(url), title)
             elif isinstance(result, str) and result.strip():
                 self.add(args.get("url"), result)
         elif name in SEARCH_TOOLS:
@@ -1952,6 +2011,8 @@ class EpisodeEvidence:
                 self.board_calls.append(call)
                 for url, _, _ in call.jobs:
                     self.url_company.setdefault(shown_url_key(url), call.names[0])
+                for url, title in call.titles.items():
+                    self.url_title.setdefault(shown_url_key(url), title)
 
     def _add_listed(self, value: Any) -> None:
         if isinstance(value, dict):
@@ -2326,12 +2387,32 @@ NEUTRAL_EXTRA_BACKINGS = ("named", "dated", "prompt_filters")
 PROMPT_FILTER_WINDOW = 300
 # Weight of the share of listed items a shown text backs, beside recall x precision.
 EVIDENCE_SHARE_WEIGHT = 0.2
+# The rules grade's gold_gated_share may name: their share term counts only when the reply matches at least one gold
+# item, so a list of backed items that gold does not hold (department labels, off-target companies) earns nothing.
+GOLD_GATED_SHARE_RULES = ("team_tech", "team_tech_norm", "funding_screen")
+# The rules grade's team_unbacked_gold_credit applies to, in place of EVIDENCE_UNSUPPORTED_CREDIT.
+TEAM_TECH_RULES = ("team_tech", "team_tech_norm")
 HIRING_BACKED_CREDIT = 0.3
 # Slack over the largest job-board figure a stated count may reach: this share of it, or 1.
 HIRING_FIGURE_TOLERANCE = 0.1
+# The rules grade's count_near_shown may name: a stated count is backed only when it is within COUNT_NEAR_SHOWN_RATIO
+# either way of a count a job-board call for that company returned for its query (_query_counts), so a guess below the
+# board's largest figure no longer passes.
+COUNT_NEAR_SHOWN_RULES = ("hiring_rank_tied", "hiring_rank_range_tied")
+# About the square root of 2: half a doubling either way of a shown count.
+COUNT_NEAR_SHOWN_RATIO = 1.41
 # A funding page backs a stated amount within this factor of it either way, which covers a round reported in another
 # currency and converted to dollars.
 FUNDING_BACKING_RATIO = 1.6
+# The rules grade's amount_near_company may name: a shown page backs a listed company only with an amount written within
+# AMOUNT_NEAR_COMPANY_WINDOW characters of a mention of the company, and the page's €, £ and ₹ marks read as currency.
+AMOUNT_NEAR_COMPANY_RULES = ("funding_screen",)
+# About two lines of a funding roundup, so one company does not take a neighbour's amount; it covers 99% of the gold
+# companies whose page writes a matching amount anywhere.
+AMOUNT_NEAR_COMPANY_WINDOW = 150
+# The rules progress_share measures. The environment's progress_credit pays a training-only reward for that share, so
+# samples of one task that fail the same way still differ by how far their research got.
+PROGRESS_RULES = ("funding_screen", "team_tech", "team_tech_norm")
 _YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 # "Merck & Co" is a different company from "Merck Group": under neutral_extra_backing "dated" an acquirer's bare first
 # word followed by this does not name the acquirer, unless the prompt's acquirer is itself written so.
@@ -2351,6 +2432,14 @@ _MONEY = re.compile(
     r"|(\d+(?:[.,]\d+)?)\s*(billion|million|bn|mn|m)s?\s*(?:of\s+|d')?(?:usd|dollars?|eur|euros?|pounds?|francs?|gbp|chf)"
 )
 _MONEY_SCALE = {"billion": 1e9, "bn": 1e9, "b": 1e9, "million": 1e6, "mn": 1e6, "mln": 1e6, "m": 1e6}
+# Currency marks ASCII folding drops, spelled as the codes _MONEY reads.
+_CURRENCY_MARKS = {"€": " eur ", "£": " gbp ", "₹": " inr "}
+
+
+def _spell_currency_marks(text: str) -> str:
+    for mark, code in _CURRENCY_MARKS.items():
+        text = text.replace(mark, code)
+    return text
 
 
 def is_doc_page(url_key: str, own_hosts: list[str]) -> bool:
@@ -2441,11 +2530,15 @@ def text_amounts(text: str) -> list[float]:
     """Every amount ``text`` writes with a currency mark and a million or billion unit, as a plain number in that
     currency."""
     out = []
-    for m in _MONEY.finditer(_fold_text(text.replace("€", " eur ").replace("£", " gbp ").replace("₹", " inr "))):
+    for m in _MONEY.finditer(_fold_text(_spell_currency_marks(text))):
         number, unit = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
         # A lone comma followed by one or two digits is a decimal comma ("12,5 millions").
         decimal = number.count(",") == 1 and len(number.split(",")[1]) < 3
-        value = float(number.replace(",", ".") if decimal else number.replace(",", ""))
+        try:
+            value = float(number.replace(",", ".") if decimal else number.replace(",", ""))
+        except ValueError:
+            # A range whose dash the folding dropped ("$1.5-1.8 billion" read as "1.51.8") names no single amount.
+            continue
         out.append(value * _MONEY_SCALE[unit])
     return out
 
@@ -2616,19 +2709,23 @@ def _month_range(start: tuple[int, int], end: tuple[int, int]) -> list[tuple[int
 
 @dataclass
 class _Shown:
-    """An episode's evidence folded for matching: URL key -> folded texts, and job-posting URL key -> company."""
+    """An episode's evidence folded for matching: URL key -> folded texts, job-posting URL key -> company, and
+    job-posting URL key -> job title."""
 
     pages: dict[str, list[str]]
     url_company: dict[str, str]
     board_calls: list[BoardCall]
     own_hosts: list[str] = field(default_factory=list)
+    url_title: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def build(cls, evidence: EpisodeEvidence) -> "_Shown":
+    def build(cls, evidence: EpisodeEvidence, currency_marks: bool = False) -> "_Shown":
+        """``currency_marks``: spell the €, £ and ₹ marks folding would drop as the currency codes they stand for."""
+        spell = _spell_currency_marks if currency_marks else str
         pages: dict[str, list[str]] = {}
         for url, texts in evidence.texts.items():
-            pages.setdefault(shown_url_key(url), []).extend(_fold_text(_URL_IN_TEXT.sub(" ", t)) for t in texts)
-        return cls(pages, dict(evidence.url_company), list(evidence.board_calls))
+            pages.setdefault(shown_url_key(url), []).extend(_fold_text(_URL_IN_TEXT.sub(" ", spell(t))) for t in texts)
+        return cls(pages, dict(evidence.url_company), list(evidence.board_calls), url_title=dict(evidence.url_title))
 
     def cited(self, urls: list[str]) -> list[tuple[str, str]]:
         """(url key, text) for each shown text under one of ``urls``."""
@@ -2661,6 +2758,21 @@ def _company_forms(name: str, domain: str = "") -> list[str]:
 
 def _mentions(text: str, patterns: list[re.Pattern[str]]) -> bool:
     return any(p.search(text) for p in patterns)
+
+
+def _amount_near(text: str, amount: float, item: list[re.Pattern[str]]) -> bool:
+    """Whether ``text`` writes an amount within FUNDING_BACKING_RATIO of ``amount`` no more than
+    AMOUNT_NEAR_COMPANY_WINDOW characters from a mention of the item."""
+    spans = [m.span() for p in item for m in p.finditer(text)]
+    for m in _MONEY.finditer(text):
+        if not any(1 / FUNDING_BACKING_RATIO <= a / amount <= FUNDING_BACKING_RATIO for a in text_amounts(m.group(0))):
+            continue
+        if any(
+            m.start() - end <= AMOUNT_NEAR_COMPANY_WINDOW and start - m.end() <= AMOUNT_NEAR_COMPANY_WINDOW
+            for start, end in spans
+        ):
+            return True
+    return False
 
 
 def _backing(
@@ -2701,11 +2813,18 @@ class _Item:
     """A backed extra that costs nothing in precision (grade's ``neutral_backed_extras``)."""
 
 
-def _evidence_list_score(items: list[_Item], denominator: int, quality: float | None = None) -> GradeResult:
+def _evidence_list_score(
+    items: list[_Item],
+    denominator: int,
+    quality: float | None = None,
+    unbacked_credit: float = EVIDENCE_UNSUPPORTED_CREDIT,
+    gold_gated_share: bool = False,
+) -> GradeResult:
     """EVIDENCE_SHARE_WEIGHT x share of scored items backed and inside the prompt's filter + the rest x quality x
-    precision. quality defaults to the support-weighted recall over ``denominator`` gold items; precision is matched /
-    (matched + unbacked extras + filter breakers + EVIDENCE_SUPPORTED_EXTRA_WEIGHT x backed extras), where a backed
-    extra marked ``neutral`` costs 0."""
+    precision. quality defaults to the support-weighted recall over ``denominator`` gold items, where an unbacked gold
+    item earns ``unbacked_credit``; precision is matched / (matched + unbacked extras + filter breakers +
+    EVIDENCE_SUPPORTED_EXTRA_WEIGHT x backed extras), where a backed extra marked ``neutral`` costs 0. Under
+    ``gold_gated_share`` the share is 0 unless at least one item matched gold."""
     scored = [it for it in items if not it.ignored]
     matched = [it for it in scored if it.gold and not it.violates]
     violating = [it for it in scored if it.violates]
@@ -2714,13 +2833,13 @@ def _evidence_list_score(items: list[_Item], denominator: int, quality: float | 
     neutral_extras = sum(it.supported and it.neutral for it in extras)
     unbacked_extras = len(extras) - backed_extras
     if quality is None:
-        earned = sum(it.earned * (1.0 if it.supported else EVIDENCE_UNSUPPORTED_CREDIT) for it in matched)
+        earned = sum(it.earned * (1.0 if it.supported else unbacked_credit) for it in matched)
         quality = min(1.0, earned / denominator) if denominator else 1.0
     cost = len(violating) + unbacked_extras + EVIDENCE_SUPPORTED_EXTRA_WEIGHT * (backed_extras - neutral_extras)
     kept = max(len(matched), 1)
     precision = kept / (kept + cost) if matched or not denominator else 0.0
     backed = [it for it in scored if it.supported and not it.violates]
-    share = len(backed) / len(scored) if scored else 0.0
+    share = len(backed) / len(scored) if scored and (matched or not gold_gated_share) else 0.0
     score = EVIDENCE_SHARE_WEIGHT * share + (1 - EVIDENCE_SHARE_WEIGHT) * quality * precision
     return GradeResult(
         score,
@@ -2754,6 +2873,17 @@ class _EvidenceTask:
     """Backed extras cost nothing in precision (set for the rules grade's ``neutral_backed_extras`` names)."""
     neutral_extra_backing: str = "named"
     """Which backed extras ``neutral_extras`` frees (:data:`NEUTRAL_EXTRA_BACKINGS`)."""
+    gold_gated_share: bool = False
+    """The share term counts only when the reply matches a gold item (set for the rules grade's ``gold_gated_share``
+    names)."""
+    unbacked_gold_credit: float = EVIDENCE_UNSUPPORTED_CREDIT
+    """Recall credit of a matched gold item no shown text backs (grade's ``team_unbacked_gold_credit`` for team_tech)."""
+    amount_near_company: bool = False
+    """A backing amount must sit within AMOUNT_NEAR_COMPANY_WINDOW characters of the company's name (set for the rules
+    grade's ``amount_near_company`` names, whose ``shown`` also spells currency marks)."""
+    count_near_shown: bool = False
+    """A hiring count is backed only near a count shown for that company (set for the rules grade's
+    ``count_near_shown`` names)."""
 
     def prompt_years(self) -> list[str]:
         """The four-digit years the prompt writes."""
@@ -2786,8 +2916,9 @@ class _EvidenceTask:
 
 def _evidence_funding_screen(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
     """A listed company earns, per gold round it matches, funding_screen's 0.5 + 0.5 if the amount is within 15%; it is
-    backed when one shown text names it and an amount within FUNDING_BACKING_RATIO of the one it states; a stated
-    amount under the prompt's floor breaks the prompt's filter."""
+    backed when one shown text names it and an amount within FUNDING_BACKING_RATIO of the one it states (under
+    ``amount_near_company``, written near the name); a stated amount under the prompt's floor breaks the prompt's
+    filter."""
     rounds = gold.get("rounds")
     if not isinstance(rounds, list):
         raise ValueError("funding_screen gold needs a 'rounds' list")
@@ -2818,14 +2949,20 @@ def _evidence_funding_screen(pred: dict[str, Any], gold: dict[str, Any], task: _
             for _, t in texts
             if amount
             and _mentions(t, forms)
-            and any(1 / FUNDING_BACKING_RATIO <= a / amount <= FUNDING_BACKING_RATIO for a in text_amounts(t))
+            and (
+                _amount_near(t, amount, forms)
+                if task.amount_near_company
+                else any(1 / FUNDING_BACKING_RATIO <= a / amount <= FUNDING_BACKING_RATIO for a in text_amounts(t))
+            )
         ]
         violates = floor is not None and amount is not None and amount < floor
         neutral = task.neutral_extras and (
             task.neutral_extra_backing == "named" or any(task.meets_prompt(t, forms) for t in backing)
         )
         items.append(_Item(name, bool(fresh), bool(backing), earned, violates, neutral=neutral))
-    return _evidence_list_score(items, min(len(rounds), FUNDING_SCREEN_MAX_LISTED))
+    return _evidence_list_score(
+        items, min(len(rounds), FUNDING_SCREEN_MAX_LISTED), gold_gated_share=task.gold_gated_share
+    )
 
 
 def _evidence_mna_screen(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
@@ -2873,18 +3010,34 @@ def _team_words_shown(name: str, company: str, text: str) -> bool:
     return bool(words) and set(words) <= set(_norm_words(text))
 
 
+def _is_cited_title(name: str, urls: list[str], shown: _Shown) -> bool:
+    """Whether ``name`` is, up to case, accents, punctuation and spacing, the job title of a posting it cites: a role,
+    not a team, even though the posting names it beside the technology."""
+    words = re.findall(r"[a-z0-9]+", _fold_text(name))
+    titles = (shown.url_title.get(shown_url_key(u)) for u in urls)
+    return bool(words) and any(re.findall(r"[a-z0-9]+", _fold_text(t)) == words for t in titles if t)
+
+
+def _team_tech_patterns(tech_name: str) -> list[re.Pattern[str]]:
+    """The forms a page may name a team_tech task's technology by: :func:`_item_forms` and ``_TEAM_TECH_SHORT_FORMS``."""
+    if not tech_name:
+        return []
+    return _patterns(_item_forms(tech_name) + list(_TEAM_TECH_SHORT_FORMS.get(normalize_name(tech_name), ())))
+
+
 def _evidence_team_tech(
     pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask, normalised: bool
 ) -> GradeResult:
-    """A listed team is backed when a URL it cites was shown and that text names the technology, the company (or is a
-    posting a job-board call for it listed) and every word of the team's name; a second name for a gold team already
-    found counts as an extra."""
+    """A listed team is backed when a URL it cites was shown and that text names the technology (by a form
+    :func:`_item_forms` or ``_TEAM_TECH_SHORT_FORMS`` gives), the company (or is a posting a job-board call for it
+    listed) and every word of the team's name, and the name is not the job title of a posting it cites; a second name
+    for a gold team already found counts as an extra."""
     base = _grade_team_tech(pred, gold, normalised)
     if base.error:
         return base
     yes, grey = gold["yes"], gold.get("grey") or []
     company = str(gold.get("company") or "")
-    tech = _patterns(_item_forms(str(gold.get("tech") or ""))) if gold.get("tech") else []
+    tech = _team_tech_patterns(str(gold.get("tech") or ""))
     company_p = task.company_patterns(company) or []
     listed = _listed(pred, "teams")[:TEAM_MAX_LISTED]
     names = [_item_name(item) for item in listed]
@@ -2898,12 +3051,20 @@ def _evidence_team_tech(
             _team_match(name, g, company) or (normalised and team_name_norm_tier(name, g, company) is not None)
             for g in grey
         )
-        texts = task.shown.cited(_item_evidence_urls(item))
-        supported = any(_team_words_shown(name, company, t) for _, t in texts) and _backing(
-            task.shown, texts, tech, [], company_p
+        urls = _item_evidence_urls(item)
+        texts = task.shown.cited(urls)
+        supported = (
+            not _is_cited_title(name, urls, task.shown)
+            and any(_team_words_shown(name, company, t) for _, t in texts)
+            and _backing(task.shown, texts, tech, [], company_p)
         )
         items.append(_Item(name, i is not None, supported, 1.0 if i is not None else 0.0, ignored=grey_hit))
-    return _evidence_list_score(items, min(len(yes), TEAM_MAX_LISTED))
+    return _evidence_list_score(
+        items,
+        min(len(yes), TEAM_MAX_LISTED),
+        unbacked_credit=task.unbacked_gold_credit,
+        gold_gated_share=task.gold_gated_share,
+    )
 
 
 def _evidence_open_stack(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask) -> GradeResult:
@@ -2978,22 +3139,55 @@ def _evidence_subsidiary_v2(pred: dict[str, Any], gold: dict[str, Any], task: _E
     return _evidence_list_score(items, len(active), quality=0.4 * named_recall + 0.6 * f1)
 
 
+def _posting_counts(mine: list[BoardCall], window: tuple[str, str] | None) -> set[int]:
+    """The number of distinct postings ``mine`` listed, of those matching the keyword in the title, and of either inside
+    the gold window."""
+    jobs = {url: (day, title) for c in mine for url, day, title in c.jobs}
+    sets = [list(jobs.values()), [j for j in jobs.values() if j[1]]]
+    if window:
+        sets += [[j for j in s if j[0] and window[0] <= j[0] <= window[1]] for s in list(sets)]
+    return {len(s) for s in sets}
+
+
 def _hiring_figures(calls: list[BoardCall], entity: Any, window: tuple[str, str] | None) -> list[int]:
     """The figures the episode's job-board calls for ``entity`` showed: each headline figure, and the number of
     distinct postings listed, of those matching the keyword in the title, and of either inside the gold window."""
     mine = [c for c in calls if any(_entity_match(n, entity) for n in c.names)]
     if not mine:
         return []
-    jobs = {url: (day, title) for c in mine for url, day, title in c.jobs}
-    sets = [list(jobs.values()), [j for j in jobs.values() if j[1]]]
-    if window:
-        sets += [[j for j in s if j[0] and window[0] <= j[0] <= window[1]] for s in list(sets)]
-    return sorted({f for c in mine for f in c.figures} | {len(s) for s in sets})
+    return sorted({f for c in mine for f in c.figures} | _posting_counts(mine, window))
+
+
+def _query_counts(calls: list[BoardCall], entity: Any, window: tuple[str, str] | None) -> list[int]:
+    """The counts count_near_shown backs a stated count with, from the episode's job-board calls for ``entity``: each
+    match total a call returned (matched, matched_any, matched_title, matched_function), each of those fields summed
+    over the distinct queries that returned it, as a reply that splits a function into several keywords adds them, and
+    the distinct-posting counts of :func:`_posting_counts` other than 0. Board totals and per-department or per-team
+    counts stay out: they do not count the roles the call asked for, and their many small figures would back a
+    guess."""
+    mine = [c for c in calls if any(_entity_match(n, entity) for n in c.names)]
+    if not mine:
+        return []
+    by_field: dict[str, dict[str, int]] = {}
+    for c in mine:
+        for name, value in c.query_counts.items():
+            by_field.setdefault(name, {})[c.query] = value
+    counts = {v for per_query in by_field.values() for v in per_query.values()}
+    counts |= {sum(per_query.values()) for per_query in by_field.values() if len(per_query) > 1}
+    return sorted(counts | {n for n in _posting_counts(mine, window) if n})
+
+
+def _near_shown(stated: float, shown: int) -> bool:
+    """Whether ``stated`` is within COUNT_NEAR_SHOWN_RATIO of ``shown`` either way; only 0 is near a shown 0."""
+    if shown == 0:
+        return stated == 0
+    return shown / COUNT_NEAR_SHOWN_RATIO <= stated <= shown * COUNT_NEAR_SHOWN_RATIO
 
 
 def _evidence_hiring(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask, ranged: bool) -> GradeResult:
     """Per company: 0 when no job-board call of the episode resolved that company's board, or the stated count is above
-    every figure those calls showed (with HIRING_FIGURE_TOLERANCE slack), else HIRING_BACKED_CREDIT + the rest x the
+    every figure those calls showed (with HIRING_FIGURE_TOLERANCE slack; under ``count_near_shown``, when it is not
+    within COUNT_NEAR_SHOWN_RATIO of one of :func:`_query_counts`), else HIRING_BACKED_CREDIT + the rest x the
     count credit. Order is gated as hiring_order_gate "near" gates it, with both counts also backed: score = order
     weight x gated pair share + the rest x mean company credit; one count for every company scores 0."""
     parts = _hiring_rank_parts(pred, gold, ranged)
@@ -3004,6 +3198,10 @@ def _evidence_hiring(pred: dict[str, Any], gold: dict[str, Any], task: _Evidence
     window = (str(window[0]), str(window[1])) if isinstance(window, list) and len(window) == 2 else None
     backed = []
     for c, p in zip(gold["counts"], predicted, strict=True):
+        if task.count_near_shown:
+            shown = _query_counts(task.shown.board_calls, c, window)
+            backed.append(p is not None and any(_near_shown(p, f) for f in shown))
+            continue
         figures = _hiring_figures(task.shown.board_calls, c, window)
         top = max(figures, default=None)
         backed.append(p is not None and top is not None and 0 <= p <= top + max(1.0, HIRING_FIGURE_TOLERANCE * top))
@@ -3186,6 +3384,194 @@ HIRING_GATED_RULES: dict[str, Callable[[dict[str, Any], dict[str, Any], str, flo
 }
 
 
+def _funding_progress(gold: dict[str, Any], shown: _Shown) -> float:
+    """Share of gold rounds that a shown text names with an amount within FUNDING_BACKING_RATIO of the gold amount,
+    written within AMOUNT_NEAR_COMPANY_WINDOW characters of the name, whether the reply lists the company or not."""
+    rounds = gold.get("rounds")
+    if not isinstance(rounds, list):
+        raise ValueError("funding_screen gold needs a 'rounds' list")
+    if not rounds:
+        return 0.0
+    texts = [t for _, t in shown.all()]
+    found = 0
+    for r in rounds:
+        amount = to_number(r.get("amount_usd")) if isinstance(r, dict) else None
+        forms = _patterns(_product_forms(r))
+        found += bool(amount) and any(_mentions(t, forms) and _amount_near(t, amount, forms) for t in texts)
+    return min(1.0, found / min(len(rounds), FUNDING_SCREEN_MAX_LISTED))
+
+
+def _team_progress(pred: dict[str, Any], gold: dict[str, Any], task: _EvidenceTask, normalised: bool) -> float:
+    """Share of gold teams (at most TEAM_MAX_LISTED) that a page a listed team cites backs as _evidence_team_tech backs
+    a team: it names every word of the gold team, the technology and the company. A listed team that matched gold
+    counts with all its cited URLs. Any other counts with its first cited URL only when its name reads as one taken
+    from a posting: specific, not a department label the episode's job-board results showed, and not the title of the
+    posting it cites. A team gold holds that the reply names wrongly still earns, so a sample that cited the right
+    posting ranks above one that copied department labels."""
+    yes = gold.get("yes")
+    if not isinstance(yes, list):
+        raise ValueError("team_tech gold needs a 'yes' list")
+    if not yes or not isinstance(pred.get("teams"), list):
+        return 0.0
+    company = str(gold.get("company") or "")
+    tech = _team_tech_patterns(str(gold.get("tech") or ""))
+    company_p = task.company_patterns(company) or []
+    shown = task.shown
+    listed = _listed(pred, "teams")[:TEAM_MAX_LISTED]
+    names = [_item_name(item) for item in listed]
+    matched, _ = _team_matches(names, yes, company, normalised)
+    labels = {" ".join(_norm_words(label)) for call in shown.board_calls for label in call.department_labels}
+    urls: list[str] = []
+    for pos, (item, name) in enumerate(zip(listed, names, strict=True)):
+        cited = _item_evidence_urls(item)
+        if not name or not cited:
+            continue
+        if pos in matched:
+            urls += cited
+        elif (
+            _anchored(team_name_norm_tokens(_NORM_BRACKET.sub(" ", name), company))
+            and " ".join(_norm_words(name)) not in labels
+            and not _is_cited_title(name, cited[:1], shown)
+        ):
+            urls.append(cited[0])
+    texts = shown.cited(urls)
+    found = sum(
+        any(
+            _team_words_shown(form, company, t) and _backing(shown, [(k, t)], tech, [], company_p)
+            for form in _entity_names(team)
+            for k, t in texts
+        )
+        for team in yes
+    )
+    return min(1.0, found / min(len(yes), TEAM_MAX_LISTED))
+
+
+def progress_share(
+    rule: str, predicted: Any, gold: Any, evidence: EpisodeEvidence, prompt: str | None = None
+) -> float:
+    """How far an episode's research got toward the gold answer, in ``[0, 1]``, read from its tool results and the gold
+    (never shown to the model); 0 for a reply that is not an object. funding_screen: the share of gold rounds a shown
+    text names with the round's amount near the name, listed or not (:func:`_funding_progress`). team_tech and
+    team_tech_norm: the share of gold teams a page the reply cites backs (:func:`_team_progress`). Raises
+    ``ValueError`` for a rule outside :data:`PROGRESS_RULES` or a gold the rule cannot read."""
+    if rule not in PROGRESS_RULES:
+        raise ValueError(f"progress_share measures only {', '.join(PROGRESS_RULES)}, got {rule!r}")
+    if isinstance(gold, str):
+        gold = json.loads(gold)
+    if not isinstance(gold, dict):
+        raise TypeError(f"gold for {rule} must be a JSON object")
+    if not isinstance(predicted, dict):
+        return 0.0
+    funding = rule == "funding_screen"
+    shown = _Shown.build(evidence, currency_marks=funding)
+    if funding:
+        return _funding_progress(gold, shown)
+    return _team_progress(predicted, gold, _EvidenceTask(shown, prompt), normalised=rule == "team_tech_norm")
+
+
+def check_progress_credit(weights: Any) -> dict[str, float]:
+    """``weights``, a mapping of rules in :data:`PROGRESS_RULES` to a weight in [0, 1], as a dict of floats. Raises
+    ``ValueError`` for anything else."""
+    if not isinstance(weights, Mapping):
+        raise ValueError(f"progress_credit must map rules to weights, got {weights!r}")
+    unknown = sorted(str(rule) for rule in weights if rule not in PROGRESS_RULES)
+    if unknown:
+        raise ValueError(
+            f"progress_credit takes only {', '.join(PROGRESS_RULES)}, got {', '.join(map(repr, unknown))}"
+        )
+    out = {}
+    for rule, weight in weights.items():
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0 <= weight <= 1:
+            raise ValueError(f"progress_credit weight for {rule} must be a number in [0, 1], got {weight!r}")
+        out[rule] = float(weight)
+    return out
+
+
+# The open_stack rules, each grading a reply's "technologies" against gold's "yes" products.
+OPEN_STACK_RULES = (
+    "open_stack",
+    "open_stack_beyond_prior",
+    "open_stack_prior_if_wrong",
+    "open_stack_grounded",
+    "open_stack_grounded_prior",
+    "open_stack_grounded_named_prior",
+)
+# The rules discovery_share measures, each with the gold key that lists its items.
+DISCOVERY_RULES: dict[str, str] = {
+    "funding_screen": "rounds",
+    "mna_screen": "targets",
+    **dict.fromkeys(OPEN_STACK_RULES, "yes"),
+}
+# The evidence rules whose grade counts unsupported extras (listed items gold does not hold and no shown text backs).
+PADDING_RULES = (*DISCOVERY_RULES, "team_tech", "team_tech_norm", "subsidiary_tech_v2")
+
+
+def fetched_page_text(content: Any) -> str:
+    """The text of one fetch_page result as :meth:`EpisodeEvidence.add_tool_result` keeps it: every string of a JSON
+    result that has page content except its URL fields, a non-JSON result as it is, and "" for an error."""
+    result = _json_or_text(content)
+    if isinstance(result, dict):
+        return "\n".join(_texts_without_urls(result)) if "content" in result else ""
+    return result if isinstance(result, str) else ""
+
+
+def _names_round(text: str, entity: Any) -> bool:
+    """Whether ``text`` names a gold funding round's company with an amount within FUNDING_BACKING_RATIO of the round's
+    written within AMOUNT_NEAR_COMPANY_WINDOW characters of the name, € £ and ₹ read as currency."""
+    amount = to_number(entity.get("amount_usd")) if isinstance(entity, dict) else None
+    if not amount:
+        return False
+    folded = _fold_text(_URL_IN_TEXT.sub(" ", _spell_currency_marks(text)))
+    forms = _patterns(_product_forms(entity))
+    return _mentions(folded, forms) and _amount_near(folded, amount, forms)
+
+
+def discovery_share(
+    rule: str, gold: Any, fetched: Iterable[tuple[str, Any]], prompt: str | None = None
+) -> float | None:
+    """The share of the gold items that the text of at least one fetched page names, in ``[0, 1]``; ``None`` when gold
+    lists none, or for mna_screen and the open_stack rules when ``prompt`` names no company. ``fetched`` holds the
+    episode's fetch_page calls as (url asked for, result as the model received it); search results never count.
+    funding_screen: a round counts when a page names its company with the round's amount near the name
+    (:func:`_names_round`). mna_screen and the open_stack rules: a target or product counts when one page names it (by
+    name, alias, domain or a form ``_ALIASES`` treats as the same) and also the company the prompt asks about (the
+    acquirer, or the company whose stack it is), as :func:`_backing` backs an item, so an integration page and another
+    host's documentation page never count. Raises ``ValueError`` for a rule outside :data:`DISCOVERY_RULES` or a gold
+    whose item list is missing."""
+    if rule not in DISCOVERY_RULES:
+        raise ValueError(f"discovery_share measures only {', '.join(DISCOVERY_RULES)}, got {rule!r}")
+    if isinstance(gold, str):
+        gold = json.loads(gold)
+    items = gold.get(DISCOVERY_RULES[rule]) if isinstance(gold, dict) else None
+    if not isinstance(items, list):
+        raise ValueError(f"{rule} gold needs a {DISCOVERY_RULES[rule]!r} list")
+    if not items:
+        return None
+    pages = [(url, t) for url, t in ((str(url or ""), fetched_page_text(c)) for url, c in fetched) if t]
+    if rule == "funding_screen":
+        return sum(any(_names_round(t, item) for _, t in pages) for item in items) / len(items)
+    task = _EvidenceTask(_Shown({}, {}, []), prompt)
+    company = task.company_patterns()
+    if not company:
+        return None
+    shown = [(shown_url_key(url), _fold_text(_URL_IN_TEXT.sub(" ", t))) for url, t in pages]
+    found = sum(_backing(task.shown, shown, _patterns(_product_forms(item)), [], company) for item in items)
+    return found / len(items)
+
+
+def check_padding_rules(rules: Iterable[str]) -> frozenset[str]:
+    """``rules`` as a set. Raises ``ValueError`` for a rule outside :data:`PADDING_RULES`."""
+    if isinstance(rules, str):
+        raise ValueError(f"padding_penalty_rules must be a list of rules, got the string {rules!r}")
+    out = frozenset(rules)
+    unknown = sorted(out - set(PADDING_RULES))
+    if unknown:
+        raise ValueError(
+            f"padding_penalty_rules takes only {', '.join(PADDING_RULES)}, got {', '.join(map(repr, unknown))}"
+        )
+    return out
+
+
 def check_neutral_backed_extras(rules: Iterable[str], backing: str) -> frozenset[str]:
     """``rules`` as a set. Raises ``ValueError`` for a rule outside :data:`NEUTRAL_EXTRA_RULES` or a ``backing`` outside
     :data:`NEUTRAL_EXTRA_BACKINGS`."""
@@ -3202,6 +3588,52 @@ def check_neutral_backed_extras(rules: Iterable[str], backing: str) -> frozenset
     return out
 
 
+def check_gold_gated_share(rules: Iterable[str]) -> frozenset[str]:
+    """``rules`` as a set. Raises ``ValueError`` for a rule outside :data:`GOLD_GATED_SHARE_RULES`."""
+    if isinstance(rules, str):
+        raise ValueError(f"gold_gated_share must be a list of rules, got the string {rules!r}")
+    out = frozenset(rules)
+    unknown = sorted(out - set(GOLD_GATED_SHARE_RULES))
+    if unknown:
+        raise ValueError(
+            f"gold_gated_share takes only {', '.join(GOLD_GATED_SHARE_RULES)}, got {', '.join(map(repr, unknown))}"
+        )
+    return out
+
+
+def check_amount_near_company(rules: Iterable[str]) -> frozenset[str]:
+    """``rules`` as a set. Raises ``ValueError`` for a rule outside :data:`AMOUNT_NEAR_COMPANY_RULES`."""
+    if isinstance(rules, str):
+        raise ValueError(f"amount_near_company must be a list of rules, got the string {rules!r}")
+    out = frozenset(rules)
+    unknown = sorted(out - set(AMOUNT_NEAR_COMPANY_RULES))
+    if unknown:
+        raise ValueError(
+            f"amount_near_company takes only {', '.join(AMOUNT_NEAR_COMPANY_RULES)}, got {', '.join(map(repr, unknown))}"
+        )
+    return out
+
+
+def check_count_near_shown(rules: Iterable[str]) -> frozenset[str]:
+    """``rules`` as a set. Raises ``ValueError`` for a rule outside :data:`COUNT_NEAR_SHOWN_RULES`."""
+    if isinstance(rules, str):
+        raise ValueError(f"count_near_shown must be a list of rules, got the string {rules!r}")
+    out = frozenset(rules)
+    unknown = sorted(out - set(COUNT_NEAR_SHOWN_RULES))
+    if unknown:
+        raise ValueError(
+            f"count_near_shown takes only {', '.join(COUNT_NEAR_SHOWN_RULES)}, got {', '.join(map(repr, unknown))}"
+        )
+    return out
+
+
+def check_team_unbacked_gold_credit(credit: float) -> float:
+    """``credit`` as a float. Raises ``ValueError`` outside [0, 1] or for a non-number."""
+    if isinstance(credit, bool) or not isinstance(credit, (int, float)) or not 0 <= credit <= 1:
+        raise ValueError(f"team_unbacked_gold_credit must be a number in [0, 1], got {credit!r}")
+    return float(credit)
+
+
 def grade(
     rule: str,
     predicted: Any,
@@ -3215,6 +3647,10 @@ def grade(
     hiring_near_credit: float = HIRING_RANK_NEAR_CREDIT,
     neutral_backed_extras: Iterable[str] = (),
     neutral_extra_backing: str = "named",
+    gold_gated_share: Iterable[str] = (),
+    team_unbacked_gold_credit: float = EVIDENCE_UNSUPPORTED_CREDIT,
+    amount_near_company: Iterable[str] = (),
+    count_near_shown: Iterable[str] = (),
 ) -> GradeResult:
     """Score ``predicted`` (the parsed answer, ``None`` on a parse failure) against ``gold`` under ``rule``; the score
     is clamped to ``[0, 1]`` (``[-1, 1]`` under a ``signed`` rule) and rounded to 6 places. A malformed prediction
@@ -3230,8 +3666,18 @@ def grade(
     credit both companies of a pair need for order credit wherever hiring order is gated "near".
     ``neutral_backed_extras`` (rules of :data:`NEUTRAL_EXTRA_RULES`) are the evidence rules whose backed extras cost
     nothing in precision; ``neutral_extra_backing`` (:data:`NEUTRAL_EXTRA_BACKINGS`) picks which backed extras those
-    are. Unbacked extras and filter breakers keep their cost. Raises ``ValueError`` for an unknown rule or a gold answer the rule cannot read, and ``TypeError`` for a
-    gold that is not a JSON object: those are dataset faults, not model errors."""
+    are. Unbacked extras and filter breakers keep their cost. ``gold_gated_share`` (rules of
+    :data:`GOLD_GATED_SHARE_RULES`) are the evidence rules whose share term counts only when the reply matches at least
+    one gold item. ``team_unbacked_gold_credit`` is the recall credit of a found gold team no shown text backs under the
+    rules in :data:`TEAM_TECH_RULES`; every other rule keeps :data:`EVIDENCE_UNSUPPORTED_CREDIT`.
+    ``amount_near_company`` (rules of :data:`AMOUNT_NEAR_COMPANY_RULES`) are the evidence rules whose backing amount
+    must sit within :data:`AMOUNT_NEAR_COMPANY_WINDOW` characters of the company's name, with the shown pages' €, £ and
+    ₹ marks read as currency. ``count_near_shown`` (rules of :data:`COUNT_NEAR_SHOWN_RULES`) are the hiring rules whose
+    stated count is backed only within :data:`COUNT_NEAR_SHOWN_RATIO` of a count a job-board call for that company
+    returned for its query. All five apply only under ``evidence_credit`` "on", and their defaults grade as before.
+    Raises ``ValueError`` for an unknown rule or a gold
+    answer the rule cannot read, and ``TypeError`` for a gold that is not a JSON object: those are dataset faults, not
+    model errors."""
     if hiring_order_gate not in HIRING_ORDER_GATES:
         raise ValueError(
             f"hiring_order_gate must be one of {', '.join(HIRING_ORDER_GATES)}, got {hiring_order_gate!r}"
@@ -3243,6 +3689,10 @@ def grade(
     if rule not in GRADING_RULES:
         raise ValueError(f"unknown grading rule {rule!r}; known rules: {', '.join(sorted(GRADING_RULES))}")
     neutral_rules = check_neutral_backed_extras(neutral_backed_extras, neutral_extra_backing)
+    gated_rules = check_gold_gated_share(gold_gated_share)
+    team_unbacked = check_team_unbacked_gold_credit(team_unbacked_gold_credit)
+    near_rules = check_amount_near_company(amount_near_company)
+    count_rules = check_count_near_shown(count_near_shown)
     if isinstance(gold, str):
         gold = json.loads(gold)
     if not isinstance(gold, dict):
@@ -3257,11 +3707,15 @@ def grade(
             predicted,
             gold,
             _EvidenceTask(
-                _Shown.build(evidence),
+                _Shown.build(evidence, currency_marks=rule in near_rules),
                 prompt,
                 hiring_near_credit,
                 neutral_extras=rule in neutral_rules,
                 neutral_extra_backing=neutral_extra_backing,
+                gold_gated_share=rule in gated_rules,
+                unbacked_gold_credit=team_unbacked if rule in TEAM_TECH_RULES else EVIDENCE_UNSUPPORTED_CREDIT,
+                amount_near_company=rule in near_rules,
+                count_near_shown=rule in count_rules,
             ),
         )
     elif rule in SHOWN_URL_RULES:

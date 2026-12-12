@@ -3,7 +3,8 @@
 #   VLLM_SERVER_URL=http://localhost:8000 bash examples/grpo/environmental/gtm-research/eval.sh --model <served name> --seed <int>
 # Start the server first (launch line: agent-docs/training-methods/async-grpo/environments/tasks/gtm-research.md#evaluation).
 # Options:
-#   --config <name>              dataset config: default (GTM_TASK_SET in task_set.env), that file's GTM_EXT_TASK_SET, or
+#   --config <name>              dataset config: discovery_v1 (default, the reported test split), default (GTM_TASK_SET in
+#                                task_set.env), that file's GTM_EXT_TASK_SET, or
 #                                dev (the harness sweep's dev split of train tasks; needs frozen boards like the ext set)
 #   --tool_mode <mode>           replay-or-live (default: the recording when present, the web otherwise, recording
 #                                what it fetches), or replay (the recording only; no API key, no web)
@@ -22,7 +23,8 @@
 #   --fetch_page_chars <n>  --search_snippet_chars <n>  --job_board_jobs <n>  --job_snippet_chars <n>
 #   --tool_view v1|v2       (v1: the tool outputs of runs before the switch; default v2, the recipe's)
 #   --max_observation_chars <n>
-#   --keep_tool_results <n>  --elided_result_chars <n>  --context_budget_tokens <n>  --budget_wrap_up_frac <x>
+#   --keep_tool_results <n>  --elided_result_chars <n>  --elided_job_urls <n>  --context_budget_tokens <n>
+#   --budget_wrap_up_frac <x>
 #                           (context shaping; docs page, Context budget)
 # Sweep settings (examples/grpo/environmental/gtm-research/hf_jobs/eval_sweep.sh), each left to the recipe when not given:
 #   --wrap_up_turns <n>  --max_tool_calls_per_turn <n>  --reasoning_effort low|medium|high
@@ -42,7 +44,7 @@ source "$here/task_set.env"
 usage="usage: $0 --model <served model name> --seed <int> [--config default|${GTM_EXT_TASK_SET}] [--tool_mode replay-or-live|replay] [--frozen_boards_dir <dir>|--no_frozen_boards] [--search_provider <name>] [--render_fallback true|false] [--rewind_as_of <day>] [--num_examples <n>] [--variant <tag>] [environment overrides, see the header]"
 model=""
 seed=""
-config="default"
+config="discovery_v1"
 tool_mode="replay-or-live"
 frozen_boards_dir=""
 no_frozen_boards=0
@@ -87,7 +89,7 @@ while [[ $# -gt 0 ]]; do
     --reasoning_effort_research|--reasoning_effort_answer|--reasoning_effort)
       case "$2" in low|medium|high) ;; *) echo "$1 takes low, medium or high, got $2" >&2; exit 2 ;; esac
       add_override "${1#--}" "\"$2\""; shift 2 ;;
-    --wrap_up_turns|--max_tool_calls_per_turn|--keep_tool_results|--elided_result_chars|--context_budget_tokens)
+    --wrap_up_turns|--max_tool_calls_per_turn|--keep_tool_results|--elided_result_chars|--elided_job_urls|--context_budget_tokens)
       [[ "$2" =~ ^[0-9]+$ ]] || { echo "$1 takes a whole number, got $2" >&2; exit 2; }
       add_override "${1#--}" "$2"; shift 2 ;;
     --budget_wrap_up_frac)
@@ -133,8 +135,8 @@ case "$search_provider" in
   *) echo "--search_provider must be tavily, firecrawl, linkup, linkup_pause or linkup_rewind, got $search_provider" >&2; exit 2 ;;
 esac
 case "$config" in
-  default|"$GTM_EXT_TASK_SET"|dev) ;;
-  *) echo "--config must be default, $GTM_EXT_TASK_SET (task_set.env) or dev, got $config" >&2; exit 2 ;;
+  discovery_v1|default|"$GTM_EXT_TASK_SET"|dev) ;;
+  *) echo "--config must be discovery_v1, default, $GTM_EXT_TASK_SET (task_set.env) or dev, got $config" >&2; exit 2 ;;
 esac
 if [[ -z "$rewind_as_of" ]]; then
   if [[ "$config" == "$GTM_EXT_TASK_SET" ]]; then rewind_as_of="$GTM_EXT_REWIND_AS_OF"; else rewind_as_of="$GTM_REWIND_AS_OF"; fi
@@ -144,7 +146,11 @@ server_url="${VLLM_SERVER_URL:-http://localhost:8000}"
 dataset="subham8247/gtm-research-rl"
 snapshot_repo="subham8247/gtm-research-web-snapshot"
 frozen_boards_repo="${FROZEN_BOARDS_REPO:-subham8247/gtm-research-frozen-boards}"
-recipe="examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1.yaml"
+# The discovery_eval recipe: the environment, turn cap, token budgets and sampling the reported numbers ran under.
+recipe="examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml"
+# discovery_v1 rows carry job_board_function_filter, which the recipe's per_task function filter reads.
+context_fields=(family task_id grading_rule answer_format_block)
+if [[ "$config" == discovery_v1 ]]; then context_fields+=(job_board_function_filter); fi
 out_dir="${HALO_DATA_ROOT:-/tmp/halo}/eval/gtm-research"
 if [[ "$search_provider" == tavily ]]; then
   snapshot_dir="${out_dir}/web-snapshot"
@@ -190,7 +196,7 @@ python scripts/environments/inference/eval_env.py \
   --base_url "${server_url%/}/v1" --model "$model" \
   --seed "$seed" ${turns[@]+"${turns[@]}"} ${sampling[@]+"${sampling[@]}"} \
   --num_examples "$num_examples" --max_workers 16 \
-  --context_fields family task_id grading_rule answer_format_block \
+  --context_fields "${context_fields[@]}" \
   --group_by family --id_field task_id \
   --env_kwargs "{\"tool_mode\": \"${tool_mode}\", \"snapshot_repo\": null, \"snapshot_dir\": \"${snapshot_dir}\", \"search_provider\": \"${search_provider}\", \"search_requests_per_minute\": null, \"render_fallback\": ${render_fallback}, \"rewind_as_of\": \"${rewind_as_of}\"${frozen}${overrides}}" \
   --output_path "${out_dir}/${run_name}.json" \

@@ -1,0 +1,190 @@
+# Eval only, in one Modal container: the 137 test tasks of config main_arm of subham8247/gtm-research-rl (halo-gtm
+# data/proposed_main_arm/eval.csv: 72 hiring_rank_range, 14 mna_screen, 9 open_stack, 8 tech_presence_v2, 19 team_tech,
+# 15 funding_screen), 3 samples each, scored once at step 0 and no training step after it. It scores the base model,
+# or with gtm_grpo_onebox.py's --resume-run <run> --warm-start a checkpoint's adapters (a GRPO run's or an SFT run's
+# from gtm_sft_onebox.py), which the train-begin weight push ships to the server before the eval. It shows whether
+# training on team_tech and funding_screen (the ttfs kind) moved the other families.
+# The environment is ttfs-eval-onebox.yaml's, 20 turns. Hiring, M&A, open_stack and tech_presence grade as the main arm
+# grades them (main-onebox.yaml: the same tool view, job-board filter, hiring gate and credit, and free backed M&A
+# extras), since gold_gated_share, team_unbacked_gold_credit and amount_near_company touch only the team_tech and
+# funding_screen rules. team_tech and funding_screen grade as ttfs_eval grades them. No progress_credit.
+# slice_by_task is on, so the eval line in train.log carries eval_task/<task_id>/* beside the eval_family/<family>/*
+# slices; the per-episode record is checkpoints/completions/completions_00000_eval/rank00.parquet.
+# No training step: max_steps 0 with num_train_epochs 0 leaves the Trainer zero epochs, so after eval_on_start it goes
+# straight to its end-of-training log. max_steps 0 alone would fall back to num_train_epochs (3) and train a step.
+# Layout: 2 B300s, the server (TP=1) on GPU 0 and 1 trainer rank on GPU 1. The 411 eval rows (137 x 3) run in rounds
+# of eval_rollout_batch_size rows per rank, which must divide by num_generations_eval: 207 gives two rounds, 207 and
+# 204, each about as wide as ttfs_eval's single round of 198. The trainer runs no scoring pass
+# (eval_skip_scoring_forward).
+# Launch with examples/grpo/environmental/gtm-research/modal/run.sh main_eval.
+
+# --- Model ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: eager         # Hopper's value; the Blackwell launcher overrides it with flash_attention_4
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+# --- Parallelism ---
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+# --- LoRA (the parser's defaults: r=16, alpha=32; gradient checkpointing on, which eager needs) ---
+# The main arm's targets, rank and scaling, so a warm start restores a main-arm or teacher-SFT adapter tensor for tensor.
+use_peft: true
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_up_proj
+- down_proj
+
+# --- Environment ---
+environment_type: gtm_research
+max_turns: 20                      # 19 research turns and the answer turn
+environment_kwargs:
+  # Tools search Linkup Pause, a frozen web index (LINKUP_PAUSE_API_KEY), so the same query gets the same hits in every
+  # rollout. snapshot_dir is a cache on local disk that every rollout actor of the run reads and records into:
+  # a call made once replays after that, and each entry lands through a temporary file and a rename, so racing actors
+  # never leave half a file. hf_jobs/trainer.sh points it at a directory of its own per run.
+  tool_mode: replay-or-live
+  search_provider: linkup_pause
+  snapshot_dir: /tmp/halo/gtm-research-snapshot-cache/env-grpo-oss-20b-gtm-research-lora-ep1-main-eval-onebox
+  search_requests_per_minute: 2400 # 40 a second shared by all actors on the host; Pause allows 100 per key
+  provider_fetch: true             # fetch_page of a URL a Pause search returned reads Pause's copy; others fetch live
+  render_fallback: false           # no Jina Reader: Jina is not a competition partner
+  tool_view: v2
+  frozen_boards_repo: subham8247/gtm-research-frozen-boards   # job-board reads answer from boards frozen 2026-12-05
+  reasoning_effort: low
+  reasoning_effort_research: medium   # research turns think at medium; the answer turn stays low
+  reasoning_effort_answer: low
+  keep_reasoning_across_turns: true
+  max_observation_chars: 12000     # backstop over the per-tool cuts below
+  fetch_page_chars: 6000
+  search_snippet_chars: 400
+  job_board_jobs: 25
+  job_snippet_chars: 200
+  max_tool_calls_per_turn: 3
+  tool_success_reward: 0.0
+  tool_error_penalty: 0.05
+  no_tool_use_penalty: 0.1
+  final_answer_turn: true          # turn 20 answers with no tools offered; one retry (turn 21) when it gives no answer
+  # The main arm's budgets for the server's 65,536-token window: the 16 most recent results stay whole, and a research
+  # turn whose next prompt passes 42,000 tokens leads into the answer turn.
+  keep_tool_results: 16
+  context_budget_tokens: 42000
+  budget_wrap_up_frac: 0.85
+  turn_overflow_penalty: 0.2       # an episode whose answer turns give no answer scores the floor and pays this
+  length_cutoff_penalty: 0.05
+  max_length_cutoff_recoveries: 2
+  hiring_order_gate: near           # order credit only for pairs whose two counts are near gold
+  evidence_credit: "on"             # credit for items the episode's own tool results back; logs supported_items,
+                                    # unsupported_extras and evidence_credit per family
+  hiring_near_credit: 0.25          # count credit both companies of a pair need for order credit (default 0.5)
+  # The function filter only on rows whose job_board_function_filter is true, as the main arm offers it; the column is
+  # in context_fields below.
+  job_board_function_filter: per_task
+  # The main arm's free funding and M&A extras: a backed extra costs nothing when its shown text also matches the
+  # prompt's filters (date window, headquarters place, round stage).
+  neutral_backed_extras: [funding_screen, mna_screen]
+  neutral_extra_backing: prompt_filters
+  # The share term of these rules counts only when the reply matches at least one gold item, so an answer with no
+  # gold hit gets no share credit.
+  gold_gated_share: [team_tech, team_tech_norm, funding_screen]
+  # The recall credit of a found gold team that no tool result backs (default 0.25).
+  team_unbacked_gold_credit: 0.5
+  # A funding page backs a listed company only with an amount written within 150 characters of its name, and its
+  # €, £ and ₹ amounts count.
+  amount_near_company: [funding_screen]
+  slice_by_task: true               # 137 tasks: eval_task/<task_id>/{count,reward,solve_rate} in the eval line
+
+rewards:
+- source: environment
+
+# --- Ray Workers ---
+# The budget is per node and this node has 1 trainer rank, so it holds all 96 actors.
+rollout_actor_budget: 96
+max_concurrent_rollouts: 207       # one eval round, all its 207 episodes in flight at once
+
+# --- vLLM Servers ---
+rollout_server_configs:
+- url: "http://localhost:8000"
+  group_port: 51216
+request_timeout: 300.0
+episode_timeout: 900
+
+# --- Rollout Generation ---
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 4096
+rollout_max_episode_tokens: 15000
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+
+enable_prefetch: false             # no train rounds to roll out ahead
+
+# --- Dataset ---
+# The arm config of data/proposed_main_arm (publish_hf.sh --arm-only): train is schedule.csv (1,200 rows, never read
+# here) and test is eval.csv (137 rows), the split the eval reads.
+dataset:
+- subham8247/gtm-research-rl:main_arm
+context_fields: [family, task_id, grading_rule, answer_format_block, job_board_function_filter]
+shuffle_dataset: false
+
+# --- GRPO objective (the main arm's; no step trains, so only the eval's sampling and grouping use them) ---
+num_generations: 8
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+scale_rewards_std_floor: 0.2
+routing_replay: rollout
+num_generations_eval: 3
+scale_rewards: batch
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+# --- Training: none. The main arm's batch keys stay so the trainer's construction checks see the same shapes. ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+eval_rollout_batch_size: 207       # rows per rank per eval round, 69 tasks x 3: the 411 rows run in 2 rounds
+gradient_accumulation_steps: 16
+max_steps: 0
+num_train_epochs: 0
+learning_rate: 3.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 3
+packed_microbatch_tokens: 32768
+
+# --- Optimization ---
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+# --- Output: the completion record only, no checkpoint ---
+output_dir: checkpoints/env-grpo-oss-20b-gtm-research-lora-ep1-main-eval-onebox
+save_strategy: "no"
+
+# --- Eval: the 137-task test split, 3 samples each, once at step 0. eval_strategy stays at the parser's "no", so
+# eval_on_start is the only pass. ---
+eval_on_start: true
+# Scores come from the rollouts' rewards (the eval line and the completions parquet), so the trainer runs no log-prob
+# recompute and no loss forward over the round's turn rows: eval_loss reads 0 and eval_sampling/* and eval_logps/* are
+# not logged.
+eval_skip_scoring_forward: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+enable_efficiency_metrics: true

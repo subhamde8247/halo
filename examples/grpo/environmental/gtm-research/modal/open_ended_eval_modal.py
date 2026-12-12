@@ -80,6 +80,10 @@ EVAL_FLAGS = (
     "--keep-tool-results", "16", "--context-budget-tokens", "42000", "--budget-wrap-up-frac", "0.85",
     "--max-output-tokens", "4096", "--answer-output-tokens", "4096", "--top-p", "1.0",
     "--wall-clock", "900", "--interleave-families",
+    # A cold Volume read of the frozen boards ran past the 120 s tool-call timeout in the smoke run, turning its first
+    # three search_job_board calls into timeouts; loading them before the first episode keeps step 0 and later steps
+    # on the same tool results.
+    "--wait-frozen-boards",
 )  # fmt: skip
 MAX_RESEARCH_TURNS = 15
 CONCURRENCY = 16

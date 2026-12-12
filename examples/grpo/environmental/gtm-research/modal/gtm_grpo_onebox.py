@@ -15,6 +15,14 @@ trainer on the rest, weight sync over NCCL on localhost.
     modal run gtm_grpo_onebox.py::overfit8m --resume-run <run>               # continue <run> at its newest checkpoint
     modal run gtm_grpo_onebox.py::overfit8m --resume-run <run> --warm-start  # a new run from <run>'s adapters only
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=610 modal run gtm_grpo_onebox.py::main     # main arm, 150 steps, 20 turns
+    GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=100 modal run gtm_grpo_onebox.py::ttfs_eval  # tt_fs_v3 eval x 3, no step
+    GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=130 modal run gtm_grpo_onebox.py::main_eval  # main_arm eval x 3, no step
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=110 modal run gtm_grpo_onebox.py::ttfs --extra=--max_steps=20  # stage 1
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=290 modal run gtm_grpo_onebox.py::mixed     # mixed_v1, 50 steps, 30 turns
+    GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=160 modal run gtm_grpo_onebox.py::mixed_eval  # mixed_v1 eval x 3
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=790 modal run gtm_grpo_onebox.py::discovery  # discovery_v1, 150 steps
+    GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=210 modal run gtm_grpo_onebox.py::discovery_eval  # discovery_v1 eval x 3
+    modal run gtm_grpo_onebox.py::ttfs_eval --env-set clean_replayed_reasoning=true  # recipe env kwargs, patched
 
 The image is the PR #447 recipe of human-docs/modal.md ("Online and environmental GRPO"): Halo's Blackwell trainer
 image plus the vLLM image's packages in /opt/vllm-env and its patches, shim and gpt-oss parsers under /opt, started
@@ -87,6 +95,9 @@ TESTS = os.environ.get("GTM_MODAL_TESTS") == "1"
 # training stops at the first backward; the forward, vLLM and weight sync do run there.
 GPUS = [g.strip() for g in os.environ.get("GTM_MODAL_GPUS", "B300:2").split(",") if g.strip()]
 TIMEOUT_MIN = int(os.environ.get("GTM_MODAL_TIMEOUT_MIN", "240"))
+# The training container's CPU cores, fixed at import the same way. Ray starts the environment actors on these cores,
+# each importing Halo and building its environment, so their start is CPU-bound: run.sh gives the eval kinds more.
+CPUS = int(os.environ.get("GTM_MODAL_CPUS", "16"))
 # Modal's hard limit on a function's timeout.
 MODAL_MAX_TIMEOUT_MIN = 24 * 60
 # Minutes between the wall-clock cap and Modal's timeout, for stopping the processes and the last log sync.
@@ -144,6 +155,18 @@ OVERFIT8_MAIN_RECIPE = (
     "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-main-onebox.yaml"
 )
 MAIN_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-main-onebox.yaml"
+TTFS_EVAL_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-ttfs-eval-onebox.yaml"
+MAIN_EVAL_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-main-eval-onebox.yaml"
+TTFS_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml"
+MIXED_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml"
+MIXED_EVAL_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-mixed-eval-onebox.yaml"
+DISCOVERY_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-discovery-onebox.yaml"
+DISCOVERY_EVAL_RECIPE = (
+    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml"
+)
+# The test split of config discovery_v1 (halo-gtm data/proposed_discovery_v1/eval.csv): mixed_v1's 169 tasks, then the
+# added open_stack and mna_screen ones.
+DISCOVERY_EVAL_TASKS = 223
 KIND_RECIPES = {
     "overfit": OVERFIT_RECIPE,
     "overfit8": OVERFIT8_RECIPE,
@@ -152,12 +175,29 @@ KIND_RECIPES = {
     "overfit1h": OVERFIT1_HIRING_RECIPE,
     "overfit8m": OVERFIT8_MAIN_RECIPE,
     "main": MAIN_RECIPE,
+    "ttfs_eval": TTFS_EVAL_RECIPE,
+    "main_eval": MAIN_EVAL_RECIPE,
+    "ttfs": TTFS_RECIPE,
+    "mixed": MIXED_RECIPE,
+    "mixed_eval": MIXED_EVAL_RECIPE,
+    "discovery": DISCOVERY_RECIPE,
+    "discovery_eval": DISCOVERY_EVAL_RECIPE,
 }
+# Kinds whose recipe runs the step-0 eval and no training step, so a checkpoint reaches them only as a warm start.
+EVAL_ONLY_KINDS = {"ttfs_eval", "main_eval", "mixed_eval", "discovery_eval"}
+# Kinds whose environment reads the frozen boards from the snapshot this container downloads (frozen_boards_dir),
+# so no actor asks the Hub for the repo's newest commit on its first job-board call.
+LOCAL_FROZEN_BOARDS_KINDS = {"ttfs_eval", "main_eval", "mixed_eval", "discovery_eval"}
+# Training kinds whose recipe runs no eval, and the eval-only kind that scores their checkpoints as a warm start.
+SCORED_BY_KIND = {"ttfs": "ttfs_eval", "mixed": "mixed_eval", "discovery": "discovery_eval"}
 # Kinds whose every step must roll out every task of the dataset, by task count. TRL's RepeatSampler keeps only whole
 # chunks of per_device_train_batch_size x gradient_accumulation_steps x ranks / num_generations rows per pass, so the
-# chunk has to be the whole dataset. overfit1h's dataset is one task in 8 rows, so it counts as 8. main's chunk is one
-# 8-task round of its step-by-step schedule.
-FULL_COVERAGE_TASKS = {"overfit8": 8, "overfit8h": 8, "overfit8e": 8, "overfit1h": 8, "overfit8m": 8, "main": 8}
+# chunk has to be the whole dataset. overfit1h's dataset is one task in 8 rows, so it counts as 8. main's, ttfs's and
+# mixed's chunk is one 8-task round of their step-by-step schedules.
+FULL_COVERAGE_TASKS = {
+    "overfit8": 8, "overfit8h": 8, "overfit8e": 8, "overfit1h": 8, "overfit8m": 8, "main": 8, "ttfs": 8, "mixed": 8,
+    "discovery": 8,
+}  # fmt: skip
 HTTP_PORT = 8000
 GROUP_PORT = 51216
 # The recipes pin eager attention for Hopper; Blackwell images carry FA4, which keeps gpt-oss's sinks.
@@ -176,6 +216,18 @@ WALL_CAP_EXIT = 124
 # What --resume-run and --resume-checkpoint accept: a run folder name under the Volume's /runs, and a step directory.
 RESUME_RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 CHECKPOINT_NAME = re.compile(r"checkpoint-(\d+)")
+# --env-set reads the environment's accepted keys from these constructors without importing Halo, which the launching
+# machine lacks; EnvironmentBase refuses any other environment_kwargs key, but only inside a Ray actor of a started run.
+ENV_KWARG_CLASSES = (
+    ("halo/environments/tasks/gtm_research/environment.py", "GtmResearchEnvironment"),
+    ("halo/environments/protocols/native_tool_use.py", "NativeToolUseEnvironment"),
+    ("halo/environments/environment_base.py", "EnvironmentBase"),
+)
+# Constructor parameters the environment fills itself, never from a recipe.
+ENV_KWARG_INTERNAL = {"self", "tool_registry"}
+# These pay training shaping beside the score, so an eval-only kind with one would no longer report the plain score.
+EVAL_REFUSED_ENV_KEYS = {"progress_credit", "discovery_weight", "padding_penalty", "repeat_penalty"}
+ENV_SET_ITEM = re.compile(r"([a-z_][a-z0-9_]*)=(.+)")
 # A save publishes trainer_state.json last, so a step directory without it is a save that never finished.
 TRAINER_STATE_FILE = "trainer_state.json"
 # The per-task slice slice_by_task stamps; its keys are task/<task_id>/<metric>.
@@ -651,10 +703,60 @@ def warn_changed_dataset(resume: dict, config: dict) -> None:
         )
 
 
-def build_config(recipe: str, name: str, servers: int, init_only: bool, logs: RunLogs) -> tuple[dict, str]:
-    """hf_jobs/trainer.sh's config: the recipe with its servers on localhost and a snapshot cache of the run's own.
-    Returns the config and the search key its tools need ('' for replay or init-only)."""
+def download_frozen_boards(kwargs: dict, env: dict[str, str]) -> str:
+    """The local snapshot directory of ``kwargs``' frozen_boards_repo at its frozen_boards_revision (the newest commit
+    when unset), downloaded into the Volume's HF cache; the directory's name is the commit."""
+    revision = kwargs.get("frozen_boards_revision")
+    download = (
+        "import sys; from huggingface_hub import snapshot_download; "
+        "print(snapshot_download(repo_id=sys.argv[1], repo_type='dataset', revision=sys.argv[2] or None, max_workers=16))"
+    )
+    result = subprocess.run(
+        ["python3", "-c", download, kwargs["frozen_boards_repo"], revision or ""],
+        env=env, cwd=CHECKOUT_COPY, check=True, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    snapshot = result.stdout.strip().splitlines()[-1]
+    logger.info(snapshot)
+    return snapshot
+
+
+def pin_frozen_boards(config: dict, snapshot: str, logs: RunLogs) -> None:
+    """Swap the recipe's frozen_boards_repo for ``snapshot`` as frozen_boards_dir in ``config`` and its config.yaml.
+    The environment reads a dir through the same FrozenBoards loader it reads the repo's download with, and this is
+    the directory that download returns for the same commit."""
+    kwargs = config["environment_kwargs"]
+    repo = kwargs.pop("frozen_boards_repo")
+    kwargs.pop("frozen_boards_revision", None)
+    kwargs["frozen_boards_dir"] = snapshot
+    logs.path("config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+    logger.info(f"frozen boards: {repo} at commit {Path(snapshot).name} read from {snapshot} (frozen_boards_dir)")
+
+
+def apply_env_set(config: dict, env_set: dict[str, str]) -> list[str]:
+    """Lay ``env_set`` (build_plan's, key -> YAML text) over ``config``'s environment_kwargs, each value read as YAML;
+    returns one "key: before -> after" line a key."""
+    if not env_set:
+        return []
+    if config.get("environment_kwargs") is None:
+        config["environment_kwargs"] = {}
+    kwargs = config["environment_kwargs"]
+    lines = []
+    for key, raw in env_set.items():
+        value = yaml.safe_load(raw)
+        lines.append(f"{key}: {kwargs.get(key, '<unset>')!r} -> {value!r}")
+        kwargs[key] = value
+    return lines
+
+
+def build_config(
+    recipe: str, name: str, servers: int, init_only: bool, logs: RunLogs, env_set: dict[str, str] | None = None
+) -> tuple[dict, str]:
+    """hf_jobs/trainer.sh's config: the recipe with its servers on localhost, a snapshot cache of the run's own and
+    ``env_set``'s environment_kwargs. Returns the config and the search key its tools need ('' for replay or
+    init-only)."""
     config = yaml.safe_load((Path(CHECKOUT_COPY) / recipe).read_text(encoding="utf-8"))
+    for line in apply_env_set(config, env_set or {}):
+        logger.info(f"--env-set {line}")
     listed = len(config["rollout_server_configs"])
     if listed != servers:
         raise ValueError(f"{recipe} lists {listed} rollout servers, the plan has {servers}")
@@ -672,7 +774,7 @@ def build_config(recipe: str, name: str, servers: int, init_only: bool, logs: Ru
 @app.function(
     image=image,
     gpu=GPUS,
-    cpu=16,
+    cpu=CPUS,
     memory=131072,
     volumes={DATA_ROOT: volume},
     secrets=train_secrets,
@@ -701,7 +803,9 @@ def train(plan: dict) -> int:
             start_new_session=True,
         )
         logs.start()
-        config, search_key = build_config(plan["recipe"], plan["run_name"], servers_n, plan["init_only"], logs)
+        config, search_key = build_config(
+            plan["recipe"], plan["run_name"], servers_n, plan["init_only"], logs, plan.get("env_set")
+        )
         if search_key and not os.environ.get(search_key):
             raise RuntimeError(f"the recipe searches the web and {search_key} is not in the {SEARCH_SECRET} secret")
         if plan.get("whitecircle") and not os.environ.get(WHITECIRCLE_KEY):
@@ -724,13 +828,11 @@ def train(plan: dict) -> int:
             "CUDA_VISIBLE_DEVICES": ",".join(trainer_gpus),
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         }
-        frozen = (config.get("environment_kwargs") or {}).get("frozen_boards_repo")
-        if frozen and not plan["init_only"]:
-            subprocess.run(
-                ["python3", "-c", "import sys; from huggingface_hub import snapshot_download; "
-                 "print(snapshot_download(repo_id=sys.argv[1], repo_type='dataset', max_workers=16))", frozen],
-                env=trainer_env, cwd=CHECKOUT_COPY, check=True,
-            )  # fmt: skip
+        env_kwargs = config.get("environment_kwargs") or {}
+        if env_kwargs.get("frozen_boards_repo") and not plan["init_only"]:
+            snapshot = download_frozen_boards(env_kwargs, trainer_env)
+            if plan["local_frozen_boards"]:
+                pin_frozen_boards(config, snapshot, logs)
         for (url, _), server in zip(server_urls(servers_n), procs, strict=True):
             if failure := wait_healthy(url, server, deadline):
                 raise RuntimeError(failure)
@@ -849,6 +951,7 @@ def prefetch(recipe_text: str) -> None:
 
 KINDS = (
     "check", "tests", "init", "smoke", "overfit", "overfit8", "overfit8h", "overfit8e", "overfit1h", "overfit8m", "main",
+    "ttfs_eval", "main_eval", "ttfs", "mixed", "mixed_eval", "discovery", "discovery_eval",
 )  # fmt: skip
 
 
@@ -882,13 +985,16 @@ def tests_command(paths: str, pytest_args: str) -> list[str]:
 
 def build_plan(
     kind: str, wall_cap_min: int, max_model_len: int, expect_transport: str, extra: str,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> dict:  # fmt: skip
     """The run a local entrypoint launches. Overrides are passed through to the trainer as `--key=value`.
     ``resume_run`` starts from that run's checkpoint on the Volume (``resume_checkpoint``, else its newest finished
-    one): an exact resume, or with ``warm_start`` a fresh run from its adapters."""
+    one): an exact resume, or with ``warm_start`` a fresh run from its adapters. ``env_set`` (``key=value`` items,
+    comma-separated) patches the recipe's environment_kwargs in the run's config.yaml; a plan without it has no
+    ``env_set`` key."""
     recipe = KIND_RECIPES.get(kind, RECIPE)
     resume = parse_resume(kind, resume_run, resume_checkpoint, warm_start, extra)
+    env = parse_env_set(kind, recipe, env_set)
     overrides = []
     if kind == "smoke":
         overrides = [
@@ -899,18 +1005,19 @@ def build_plan(
             "--eval_on_start=false",
             f"--max_train_row_tokens={SMOKE_ROW_CAP}",
         ]
-    if kind in ("smoke", "overfit", "overfit8", "overfit8h", "overfit8e", "overfit1h", "overfit8m", "main"):
+    if kind == "smoke" or kind in KIND_RECIPES:
         overrides.append(BLACKWELL_ATTN)
     for item in shlex.split(extra):
         if not re.fullmatch(r"--[a-z0-9_.]+=\S+", item):
             raise SystemExit(f"--extra takes trainer overrides as --key=value, got {item!r}")
         overrides.append(item)
-    return {
+    plan = {
         "kind": kind,
         "run_name": run_name(kind),
         "recipe": recipe,
         "servers": recipe_servers(recipe),
         "init_only": kind == "init",
+        "local_frozen_boards": kind in LOCAL_FROZEN_BOARDS_KINDS,
         "overrides": overrides,
         "wall_cap_min": wall_cap_min,
         "max_model_len": max_model_len,
@@ -918,6 +1025,93 @@ def build_plan(
         "whitecircle": WHITECIRCLE,
         "resume": resume,
     }
+    if env:
+        plan["env_set"] = env
+    return plan
+
+
+def environment_parameters() -> frozenset[str]:
+    """The environment_kwargs keys a gtm_research recipe may set: the parameters of ENV_KWARG_CLASSES' constructors,
+    read from the checkout's source."""
+    names: set[str] = set()
+    for path, owner in ENV_KWARG_CLASSES:
+        tree = ast.parse((CHECKOUT / path).read_text(encoding="utf-8"))
+        classes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner]
+        inits = [
+            node
+            for cls in classes
+            for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+        ]
+        if len(inits) != 1:
+            raise SystemExit(f"--env-set: no single {owner}.__init__ in {path}; update ENV_KWARG_CLASSES")
+        names.update(arg.arg for arg in (*inits[0].args.args, *inits[0].args.kwonlyargs))
+    return frozenset(names - ENV_KWARG_INTERNAL)
+
+
+def split_env_set(text: str) -> list[str]:
+    """``text``'s items, split at the commas outside brackets and braces, so a YAML list or map stays one value."""
+    items, depth, start = [], 0, 0
+    for i, char in enumerate(text):
+        if char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            items.append(text[start:i])
+            start = i + 1
+        if depth < 0:
+            break
+    if depth != 0:
+        raise SystemExit(f"--env-set {text!r}: unbalanced brackets or braces")
+    items.append(text[start:])
+    return [item.strip() for item in items if item.strip()]
+
+
+def parse_env_set(kind: str, recipe: str, text: str) -> dict[str, str]:
+    """build_plan's ``env_set``: key -> the value's YAML text, which the container reads. Refuses a kind that runs no
+    environment, a recipe of another environment, a key no constructor takes, a key given twice, and on an eval-only
+    kind EVAL_REFUSED_ENV_KEYS."""
+    if not text.strip():
+        return {}
+    if kind != "smoke" and kind not in KIND_RECIPES:
+        raise SystemExit(f"{kind} runs no environment, so it takes no --env-set")
+    recipe_text = (CHECKOUT / recipe).read_text(encoding="utf-8")
+    if not re.search(r"^environment_type:\s*gtm_research\b", recipe_text, re.M):
+        raise SystemExit(f"--env-set checks keys against gtm_research's environment, and {recipe} runs another")
+    accepted = environment_parameters()
+    env: dict[str, str] = {}
+    for item in split_env_set(text):
+        found = ENV_SET_ITEM.fullmatch(item)
+        if not found or not found.group(2).strip():
+            raise SystemExit(f"--env-set takes key=value items, comma-separated, got {item!r}")
+        key, raw = found.group(1), found.group(2).strip()
+        if key in env:
+            raise SystemExit(f"--env-set gives {key} twice")
+        if key not in accepted:
+            raise SystemExit(f"--env-set {key}: not an environment_kwargs key gtm_research's environment takes")
+        if kind in EVAL_ONLY_KINDS and key in EVAL_REFUSED_ENV_KEYS:
+            raise SystemExit(f"--env-set {key}: {kind} reports the plain score, so it takes no {key}")
+        env[key] = raw
+    return env
+
+
+def env_set_summary(plan: dict) -> str:
+    """The plan line for ``plan``'s env_set: each key's recipe value and its new one, as YAML reads them when PyYAML is
+    on the launching machine, else the text the container reads."""
+    reads_yaml = "yaml" in globals()
+    before = {}
+    if reads_yaml:
+        before = (yaml.safe_load((CHECKOUT / plan["recipe"]).read_text(encoding="utf-8")) or {}).get(
+            "environment_kwargs"
+        ) or {}
+    items = [
+        f"{key}={yaml.safe_load(raw)!r} (recipe: {before.get(key, '<unset>')!r})"
+        if reads_yaml
+        else f"{key}={raw} (YAML, read in the container)"
+        for key, raw in plan["env_set"].items()
+    ]
+    return "environment_kwargs patched in config.yaml (--env-set): " + "; ".join(items)
 
 
 def parse_resume(kind: str, run: str, checkpoint: str, warm_start: bool, extra: str) -> dict | None:
@@ -929,6 +1123,9 @@ def parse_resume(kind: str, run: str, checkpoint: str, warm_start: bool, extra: 
         return None
     if kind in ("check", "init"):
         raise SystemExit(f"{kind} trains nothing, so it takes no --resume-run")
+    # An exact resume would restore an optimizer the eval never uses, and an SFT checkpoint saves none.
+    if kind in EVAL_ONLY_KINDS and not warm_start:
+        raise SystemExit(f"{kind} trains nothing; add --warm-start to score --resume-run's adapters")
     if not RESUME_RUN_NAME.fullmatch(run):
         raise SystemExit(f"--resume-run takes a run name under the Volume's /runs, got {run!r}")
     if checkpoint and not CHECKPOINT_NAME.fullmatch(checkpoint):
@@ -1017,20 +1214,34 @@ def log_plan(plan: dict) -> None:
         "/opt/nccl_compat, /opt/gpt_oss_text_tool_parser.py, /opt/gpt_oss_reasoning_parser.py; "
         f"bucket uploader {HF_HUB_PIN} in {HF_SYNC_ENV}",
         f"vllm-python sets: {', '.join(VLLM_PROCESS_ENV)}; drops dist-packages dirs from LD_LIBRARY_PATH",
-        f"GPU options in order (GTM_MODAL_GPUS): {GPUS}; Modal timeout {TIMEOUT_MIN} min (GTM_MODAL_TIMEOUT_MIN); "
-        f"wall-clock cap {plan['wall_cap_min']} min, then exit {WALL_CAP_EXIT}",
+        f"GPU options in order (GTM_MODAL_GPUS): {GPUS}; {CPUS} CPU cores (GTM_MODAL_CPUS); Modal timeout "
+        f"{TIMEOUT_MIN} min (GTM_MODAL_TIMEOUT_MIN); wall-clock cap {plan['wall_cap_min']} min, then exit {WALL_CAP_EXIT}",
         f"secrets: {HF_SECRET} (HF_TOKEN), {SEARCH_SECRET} ({', '.join(sorted(set(SEARCH_KEYS.values())))})"
         + (f", {WHITECIRCLE_SECRET} ({WHITECIRCLE_KEY}, GTM_MODAL_WHITECIRCLE=1)" if plan["whitecircle"] else "")
         + "; rollout servers get no search or White Circle key",
         f"checkout: {CHECKOUT} -> {CHECKOUT_MOUNT} -> copy at {CHECKOUT_COPY} ({staged_summary()})",
     ]
+    if plan.get("env_set"):
+        lines.append(env_set_summary(plan))
     for option in GPUS:
         total = gpu_count(option)
         trainer_ids = ",".join(str(i) for i in range(plan["servers"], total))
         episodes, generations = episodes_per_step(plan, total - plan["servers"])
+        if plan["kind"] in EVAL_ONLY_KINDS:
+            per_round = recipe_int(plan["recipe"], plan["overrides"], "eval_rollout_batch_size", 0)
+            samples = recipe_int(plan["recipe"], plan["overrides"], "num_generations_eval", 1)
+            work = (
+                f"no training step (max_steps 0, num_train_epochs 0), the step-0 eval only: rounds of {per_round} "
+                f"rows a trainer rank, {samples} samples a task"
+            )
+        else:
+            max_steps = recipe_int(plan["recipe"], plan["overrides"], "max_steps", 0)
+            work = (
+                f"{episodes} episodes a step = {episodes // generations} tasks x {generations} samples, "
+                f"through global step {max_steps}"
+            )
         lines.append(
-            f"on {option}: {plan['servers']} server(s) on GPU 0..{plan['servers'] - 1}, trainer on {trainer_ids}; "
-            f"{episodes} episodes a step = {episodes // generations} tasks x {generations} samples"
+            f"on {option}: {plan['servers']} server(s) on GPU 0..{plan['servers'] - 1}, trainer on {trainer_ids}; {work}"
         )
     for i, (url, port) in enumerate(server_urls(plan["servers"])):
         lines.append(
@@ -1040,6 +1251,11 @@ def log_plan(plan: dict) -> None:
             lines.append(
                 f"  CUDA_VISIBLE_DEVICES=<first trainer GPU> {shlex.join(init_command(url, port, plan['expect_transport']))}"
             )
+    if plan["local_frozen_boards"]:
+        lines.append(
+            "frozen boards: the container's download of frozen_boards_repo replaces it in config.yaml as "
+            "frozen_boards_dir (the snapshot of that commit), so no environment actor calls the Hub for it"
+        )
     if not plan["init_only"]:
         nproc = gpu_count(GPUS[0]) - plan["servers"]
         overrides = list(plan["overrides"])
@@ -1060,6 +1276,11 @@ def log_plan(plan: dict) -> None:
             nproc, "<run>/config.yaml", f"{DATA_ROOT}/runs/{plan['run_name']}/checkpoints", overrides
         )
         lines.append(f"  CUDA_VISIBLE_DEVICES=<trainer GPUs> PYTHONPATH={CHECKOUT_COPY} {shlex.join(cmd)}")
+        if scorer := SCORED_BY_KIND.get(plan["kind"]):
+            lines.append(
+                f"no eval in this run; score a checkpoint with: bash run.sh {scorer} --resume-run {plan['run_name']} "
+                "--resume-checkpoint checkpoint-<N> --warm-start"
+            )
     lines.append(f"logs and per-step completions: hf://buckets/{RUNS_BUCKET}/runs/{plan['run_name']}/ every {LOG_SYNC_S} s "
                  f"and at exit; Volume halo-runs /runs/{plan['run_name']}/ (checkpoints there only)")  # fmt: skip
     logger.info("\n".join(lines))
@@ -1107,11 +1328,13 @@ def init(
 @app.local_entrypoint()
 def smoke(
     wall_cap_min: int = 120, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """5 steps of the ep1 recipe, a save at step 5, no eval, FA4, rows over SMOKE_ROW_CAP counted."""
     launch(
-        build_plan("smoke", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan(
+            "smoke", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
         skip_prefetch,
     )
 
@@ -1119,12 +1342,14 @@ def smoke(
 @app.local_entrypoint()
 def overfit(
     wall_cap_min: int = 240, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """The one-server overfit32 recipe (config overfit32_v2), FA4: 1 server and 2 trainer ranks, so 3 GPUs a
     container (run.sh overfit sets GTM_MODAL_GPUS=B300:3 and GTM_MODAL_TIMEOUT_MIN=250 unless the shell does)."""
     launch(
-        build_plan("overfit", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan(
+            "overfit", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
         skip_prefetch,
     )
 
@@ -1132,12 +1357,14 @@ def overfit(
 @app.local_entrypoint()
 def overfit8(
     wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """The overfit8 recipe (config overfit8), FA4: 1 server and 4 trainer ranks, all 8 tasks x 8 samples every step,
     30 steps (run.sh overfit8 sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115 unless the shell does)."""
     launch(
-        build_plan("overfit8", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan(
+            "overfit8", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
         skip_prefetch,
     )
 
@@ -1145,13 +1372,15 @@ def overfit8(
 @app.local_entrypoint()
 def overfit8h(
     wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """overfit8's layout and schedule on the hiring recipe (config overfit8_hiring, hiring_order_gate near): the 8
     hiring tasks x 8 samples every step (run.sh overfit8h sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115
     unless the shell does)."""
     launch(
-        build_plan("overfit8h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan(
+            "overfit8h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
         skip_prefetch,
     )
 
@@ -1159,12 +1388,14 @@ def overfit8h(
 @app.local_entrypoint()
 def overfit8e(
     wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """overfit8's tasks, layout and schedule graded with evidence_credit on and hiring_order_gate near (run.sh
     overfit8e sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115 unless the shell does)."""
     launch(
-        build_plan("overfit8e", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan(
+            "overfit8e", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
         skip_prefetch,
     )
 
@@ -1172,13 +1403,15 @@ def overfit8e(
 @app.local_entrypoint()
 def overfit1h(
     wall_cap_min: int = 40, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """overfit8e's layout and grading on one hiring task (config overfit1_hiring: HR3T-055 in 8 rows) with
     hiring_near_credit 0.25: 8 groups of 8 samples every step, 16 steps (run.sh overfit1h sets GTM_MODAL_GPUS=B300:5
     and GTM_MODAL_TIMEOUT_MIN=50 unless the shell does)."""
     launch(
-        build_plan("overfit1h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan(
+            "overfit1h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
         skip_prefetch,
     )
 
@@ -1186,14 +1419,16 @@ def overfit1h(
 @app.local_entrypoint()
 def overfit8m(
     wall_cap_min: int = 90, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """overfit8e's layout on config overfit8_main (2 extracted hiring, 2 extracted team tech, funding, M&A, open stack,
     tech presence) with the job-board function filter, hiring_near_credit 0.25 and 30 turns: all 8 tasks x 8 samples
     every step, 25 steps (run.sh overfit8m sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=100 unless the shell
     does)."""
     launch(
-        build_plan("overfit8m", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan(
+            "overfit8m", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
         skip_prefetch,
     )
 
@@ -1201,7 +1436,7 @@ def overfit8m(
 @app.local_entrypoint()
 def main(
     wall_cap_min: int = 600, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """The main arm: config main_arm (461 train tasks in a step-by-step schedule, 137 eval tasks), overfit8m's grading
     with the function filter per task and free funding and M&A extras a shown text backs inside the prompt's filters,
@@ -1209,14 +1444,148 @@ def main(
     unless the shell does). The cap allows about 165 s a step plus 4 eval passes and startup; past it, continue with
     --resume-run."""
     launch(
-        build_plan("main", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start),
+        build_plan("main", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def ttfs_eval(
+    wall_cap_min: int = 90, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """Eval only: the 66 test tasks of config tt_fs_v3 x 3 samples at step 0, the main arm's grading plus
+    gold_gated_share, team_unbacked_gold_credit 0.5 and amount_near_company, then no training step. 1 server and 1
+    trainer rank, one eval round of 198 (--extra="--eval_rollout_batch_size=105 --max_concurrent_rollouts=105" for the
+    two rounds of the 2026-12-09 base evals; run.sh ttfs_eval sets GTM_MODAL_GPUS=B300:2, GTM_MODAL_TIMEOUT_MIN=100 and
+    GTM_MODAL_CPUS=64 unless the shell does). The base model without --resume-run; a checkpoint's adapters with --resume-run <run>
+    --warm-start."""
+    launch(
+        build_plan(
+            "ttfs_eval", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def main_eval(
+    wall_cap_min: int = 120, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """Eval only: the 137 test tasks of config main_arm x 3 samples at step 0, hiring, M&A, open_stack and
+    tech_presence graded as main grades them and team_tech and funding_screen as ttfs_eval does, then no training step.
+    1 server and 1 trainer rank, two eval rounds (207 and 204) of the 411 episodes (run.sh main_eval sets
+    GTM_MODAL_GPUS=B300:2, GTM_MODAL_TIMEOUT_MIN=130 and GTM_MODAL_CPUS=64 unless the shell does). The base model
+    without --resume-run; a checkpoint's adapters with --resume-run <run> --warm-start."""
+    launch(
+        build_plan(
+            "main_eval", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def ttfs(
+    wall_cap_min: int = 100, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """GRPO on config tt_fs_v3 (a 150-step schedule of 8 tasks a step, read in order) from the base model, the main
+    arm's layout and turns at learning rate 1e-5, graded as ttfs_eval grades plus progress_credit. No eval in the run;
+    ttfs_eval scores its checkpoints. Stages stop early with --extra=--max_steps=N and continue with --resume-run. The defaults fit stage 1,
+    20 steps at about 200 s plus startup (run.sh ttfs sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=110 unless
+    the shell does); steps 20 to 50 take --wall-cap-min 140 in GTM_MODAL_TIMEOUT_MIN=150."""
+    launch(
+        build_plan("ttfs", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def mixed(
+    wall_cap_min: int = 280, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """GRPO on config mixed_v1 (a 50-step schedule of 8 tasks a step, read in order: 3 hiring, 1 open_stack, 1
+    tech_presence, 1 team_tech, 2 funding), ttfs's layout, grading and learning rate with 30 turns and count_near_shown
+    on hiring. No eval in the run; mixed_eval scores its checkpoints. Meant to start from a ttfs checkpoint's adapters
+    with --resume-run <run> --resume-checkpoint checkpoint-N --warm-start. The defaults allow about 300 s a step plus
+    startup (run.sh mixed sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=290 unless the shell does)."""
+    launch(
+        build_plan(
+            "mixed", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def mixed_eval(
+    wall_cap_min: int = 150, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """Eval only: the 169 test tasks of config mixed_v1 x 3 samples at step 0, graded as mixed grades but without
+    progress_credit, 30 turns, then no training step. 1 server and 1 trainer rank, three eval rounds (171, 171 and 165)
+    of the 507 episodes (run.sh mixed_eval sets GTM_MODAL_GPUS=B300:2, GTM_MODAL_TIMEOUT_MIN=160 and GTM_MODAL_CPUS=64
+    unless the shell does). The base model without --resume-run; a checkpoint's adapters with --resume-run <run>
+    --warm-start."""
+    launch(
+        build_plan(
+            "mixed_eval", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def discovery(
+    wall_cap_min: int = 780, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """GRPO on config discovery_v1 (a 150-step schedule of 8 tasks a step, read in order), mixed's layout, grading and
+    learning rate with clean_replayed_reasoning and fit_job_board_pages on and the training-only discovery, padding
+    and repeat terms. No eval in the run; discovery_eval scores its checkpoints. Meant to start from a mixed checkpoint's adapters with
+    --resume-run <run> --resume-checkpoint checkpoint-N --warm-start. The defaults allow about 300 s a step plus
+    startup (run.sh discovery sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=790 unless the shell does)."""
+    launch(
+        build_plan(
+            "discovery", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
+def discovery_eval(
+    wall_cap_min: int = 200, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """Eval only: the DISCOVERY_EVAL_TASKS test tasks of config discovery_v1 x 3 samples at step 0, graded as
+    mixed_eval grades with clean_replayed_reasoning and fit_job_board_pages on, 30 turns, then no training step. 1 server and 1 trainer rank,
+    four eval rounds of at most 171 episodes (run.sh discovery_eval sets GTM_MODAL_GPUS=B300:2,
+    GTM_MODAL_TIMEOUT_MIN=210 and GTM_MODAL_CPUS=64 unless the shell does). The base model without --resume-run; a
+    checkpoint's adapters with --resume-run <run> --warm-start."""
+    launch(
+        build_plan(
+            "discovery_eval",
+            wall_cap_min,
+            max_model_len,
+            "",
+            extra,
+            resume_run,
+            resume_checkpoint,
+            warm_start,
+            env_set,
+        ),
         skip_prefetch,
     )
 
 
 DEFAULT_CAPS = {
     "check": 30, "tests": TESTS_TIMEOUT_MIN, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105, "overfit8e": 105,
-    "overfit1h": 40, "overfit8m": 90, "main": 600,
+    "overfit1h": 40, "overfit8m": 90, "main": 600, "ttfs_eval": 90, "main_eval": 120, "ttfs": 100, "mixed": 280,
+    "mixed_eval": 150, "discovery": 780, "discovery_eval": 200,
 }  # fmt: skip
 # The GPUs and Modal timeout run.sh gives a kind when the shell sets no GTM_MODAL_GPUS or GTM_MODAL_TIMEOUT_MIN;
 # --print-plan uses them the same way.
@@ -1228,7 +1597,16 @@ KIND_GPUS = {
     "overfit1h": "B300:5",
     "overfit8m": "B300:5",
     "main": "B300:5",
+    "ttfs_eval": "B300:2",
+    "main_eval": "B300:2",
+    "ttfs": "B300:5",
+    "mixed": "B300:5",
+    "mixed_eval": "B300:2",
+    "discovery": "B300:5",
+    "discovery_eval": "B300:2",
 }
+# The CPU cores run.sh gives a kind when the shell sets no GTM_MODAL_CPUS; the other kinds keep the default 16.
+KIND_CPUS = {"ttfs_eval": 64, "main_eval": 64, "mixed_eval": 64, "discovery_eval": 64}
 KIND_TIMEOUT_MIN = {
     "overfit": 250,
     "overfit8": 115,
@@ -1237,6 +1615,13 @@ KIND_TIMEOUT_MIN = {
     "overfit1h": 50,
     "overfit8m": 100,
     "main": 610,
+    "ttfs_eval": 100,
+    "main_eval": 130,
+    "ttfs": 110,
+    "mixed": 290,
+    "mixed_eval": 160,
+    "discovery": 790,
+    "discovery_eval": 210,
 }
 
 if __name__ == "__main__":
@@ -1246,6 +1631,13 @@ if __name__ == "__main__":
     parser.add_argument("--resume-run", default="", help="start from this run's checkpoint on the Volume")
     parser.add_argument("--resume-checkpoint", default="", help="checkpoint-N of --resume-run (default: newest)")
     parser.add_argument("--warm-start", action="store_true", help="load only --resume-run's adapters into a new run")
+    parser.add_argument(
+        "--env-set",
+        action="append",
+        default=[],
+        help="key=value environment_kwargs patches (repeatable, or comma-separated)",
+    )
+    parser.add_argument("--wall-cap-min", type=int, default=None, help="the wall-clock cap (default: the kind's)")
     parser.add_argument("--paths", default="", help="tests: test paths, space-separated (default LINUX_TESTS)")
     parser.add_argument("--pytest-args", default="", help="tests: extra pytest arguments")
     args = parser.parse_args()
@@ -1253,6 +1645,8 @@ if __name__ == "__main__":
         GPUS = [KIND_GPUS[args.print_plan]]
     if "GTM_MODAL_TIMEOUT_MIN" not in os.environ and args.print_plan in KIND_TIMEOUT_MIN:
         TIMEOUT_MIN = KIND_TIMEOUT_MIN[args.print_plan]
+    if "GTM_MODAL_CPUS" not in os.environ and args.print_plan in KIND_CPUS:
+        CPUS = KIND_CPUS[args.print_plan]
     if args.print_plan == "check":
         logger.info(f"check: CPU container on {TRAINER_IMAGE} + {VLLM_IMAGE} pieces; runs check_image, no GPU")
     elif args.print_plan == "tests":
@@ -1268,9 +1662,9 @@ if __name__ == "__main__":
         )
     else:
         kind_plan = build_plan(
-            args.print_plan, DEFAULT_CAPS[args.print_plan], DEFAULT_MAX_MODEL_LEN,
+            args.print_plan, args.wall_cap_min or DEFAULT_CAPS[args.print_plan], DEFAULT_MAX_MODEL_LEN,
             "p2p" if args.print_plan == "init" else "", args.extra,
-            args.resume_run, args.resume_checkpoint, args.warm_start,
+            args.resume_run, args.resume_checkpoint, args.warm_start, ",".join(args.env_set),
         )  # fmt: skip
         reject_layout(kind_plan)
         log_plan(kind_plan)

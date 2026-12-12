@@ -258,6 +258,16 @@ class AsyncRolloutConfig(
             "See agent-docs/training-methods/async-grpo/evaluation.md#during-training."
         },
     )
+    eval_skip_scoring_forward: bool = field(
+        default=False,
+        metadata={
+            "help": "Evaluation rounds run no trainer forward: no log-prob recompute and no loss forward, so eval_loss "
+            "reads 0 and the loss-time and importance-sampling eval metrics are not logged. Rewards, rollout metrics "
+            "and the completions record are unchanged. Refused without an evaluation and beside a best-model metric "
+            "those forwards produce. "
+            "See agent-docs/training-methods/async-grpo/evaluation.md#during-training."
+        },
+    )
     ray_address: str | None = field(
         default=None, metadata={"help": "Ray cluster address; unset starts a local Ray instance on each rank."}
     )

@@ -162,6 +162,13 @@ def _stack_candidates(
     return torch.from_numpy(ids).to(device), torch.from_numpy(logps).to(device)
 
 
+def _unscored_step(step: StepRows) -> StepScores:
+    """The scores of an eval round under ``eval_skip_scoring_forward``: no forward ran, so every token weighs 1 and
+    nothing downstream reads a recompute, a reference or an importance-sampling mask."""
+    ratio = torch.ones_like(step.completion_mask, dtype=torch.float32)
+    return StepScores(None, None, None, ratio, None, None, None, None, None, None, fused=False)
+
+
 def rollout_valid_mask(rollout_results: list[RolloutResult], device: torch.device) -> torch.Tensor:
     return torch.tensor([r.counts_toward_baseline for r in rollout_results], device=device, dtype=torch.bool)
 
@@ -210,8 +217,12 @@ class StepBatchMixin:
             else None
         )
 
-        with torch.no_grad():
-            scores = self._score_step(step, batch_rows, rollout_routing, engine_logps, mode, plan)
+        # Config- and mode-gated like the forwards it skips, so every rank scores or none does.
+        if mode == "eval" and self.async_config.eval_skip_scoring_forward:
+            scores = _unscored_step(step)
+        else:
+            with torch.no_grad():
+                scores = self._score_step(step, batch_rows, rollout_routing, engine_logps, mode, plan)
 
         num_generations = self.num_generations if mode == "train" else self.num_generations_eval
         episode_state, traj_advantages, local_advantages = self._step_advantages(

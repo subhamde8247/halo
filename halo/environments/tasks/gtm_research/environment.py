@@ -10,7 +10,7 @@ import math
 import threading
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -31,9 +31,11 @@ from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome, Trajectory, engine_view
 from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment
 from halo.environments.rollout_config import VALID_REASONING_EFFORTS
+from halo.environments.tasks.gtm_research.call_history import episode_calls, fetched_contents, repeated_calls
 from halo.environments.tasks.gtm_research.context_budget import (
     CHARS_PER_TOKEN,
     DEFAULT_BUDGET_WRAP_UP_FRAC,
+    DEFAULT_ELIDED_JOB_URLS,
     DEFAULT_ELIDED_RESULT_CHARS,
     budget_action,
     elide_tool_results,
@@ -43,8 +45,10 @@ from halo.environments.tasks.gtm_research.context_budget import (
 from halo.environments.tasks.gtm_research.disk_cache import DiskCache
 from halo.environments.tasks.gtm_research.frozen_boards import FrozenBoards, is_frozen_answer
 from halo.environments.tasks.gtm_research.grading import (
+    DISCOVERY_RULES,
     EVIDENCE_CREDIT_MODES,
     EVIDENCE_RULES,
+    EVIDENCE_UNSUPPORTED_CREDIT,
     GRADING_RULES,
     HIRING_GATED_RULES,
     HIRING_ORDER_GATES,
@@ -52,14 +56,23 @@ from halo.environments.tasks.gtm_research.grading import (
     SHOWN_TEXT_RULES,
     SHOWN_URL_RULES,
     EpisodeEvidence,
+    check_amount_near_company,
+    check_count_near_shown,
+    check_gold_gated_share,
     check_neutral_backed_extras,
+    check_padding_rules,
+    check_progress_credit,
+    check_team_unbacked_gold_credit,
+    discovery_share,
     grade,
     parse_answer,
+    progress_share,
 )
 from halo.environments.tasks.gtm_research.job_board_view import BoardJobs, search_job_board_v2
 from halo.environments.tasks.gtm_research.live_tools import LiveTools, LiveToolSettings
 from halo.environments.tasks.gtm_research.result_views import (
     cut_job_snippets,
+    fit_job_board_page,
     max_results_note,
     recording_args,
     view_result,
@@ -127,6 +140,17 @@ Rules:
 - If the evidence is thin or conflicting, give your best supported answer rather than guessing wildly.
 - Cite the URLs your answer relies on, in the URL field the question's format names.
 - Finish with exactly one JSON object, in the format the question asks for, with its URL field filled. Put nothing after the JSON object."""
+# The default system prompt under render_fallback false, which never loads a page in a browser.
+RENDER_ON_FETCH_LINE = (
+    "- fetch_page(url, offset, render) returns the main text of a page, PDF or JSON document; use next_offset to read "
+    "further. Blocked or empty pages are retried in a browser automatically."
+)
+RENDER_OFF_FETCH_LINE = (
+    "- fetch_page(url, offset, render) returns the main text of a page or JSON document; use next_offset to read "
+    "further. There is no browser: pages that need JavaScript, block automated requests or are PDFs may come back "
+    "empty or as an error, and fetching the same url again will not help."
+)
+RENDER_OFF_SYSTEM_PROMPT = SYSTEM_PROMPT.replace(RENDER_ON_FETCH_LINE, RENDER_OFF_FETCH_LINE)
 
 WRAP_UP_NOTICE = (
     "You have {n} research turns left. Finish the lookups that matter most, then reply with your final answer as one "
@@ -164,6 +188,12 @@ SNAPSHOT_MISSES_KEY = "snapshot_misses"
 FROZEN_ANSWERS_KEY = "frozen_board_answers"
 # The shaping component that carries the negative part of a signed rule's score (EpisodeGrade's objective is [0, 1]).
 BELOW_CHANCE_COMPONENT = "below_chance"
+# The shaping component progress_credit pays, logged as reward/progress_credit apart from reward/objective.
+PROGRESS_CREDIT_COMPONENT = "progress_credit"
+# The training-only terms discovery_weight, padding_penalty and repeat_penalty pay, each logged as reward/<name>.
+DISCOVERY_COMPONENT = "discovery"
+PADDING_PENALTY_COMPONENT = "padding_penalty"
+REPEAT_PENALTY_COMPONENT = "repeat_penalty"
 TOOL_NAME_REPAIRS_KEY = "tool_name_repairs"
 GRADE_KEY = "gtm_grade"
 DROPPED_CALLS_KEY = "dropped_tool_calls"
@@ -250,6 +280,57 @@ def _with_reasoning(thinking: str, content: str) -> str:
     return f"{thinking}\n\n{content}" if content and content.strip() else thinking
 
 
+# With harmony parsing off, the reasoning parser's text keeps the channel name that opened it and the role and channel
+# names of the header after it, because the special tokens between them are dropped: "analysisWe check ...more.assistant"
+# or "...more.assistantanalysis". Under clean_replayed_reasoning, strip_reasoning_channel_names cuts them from the
+# copy later prompts replay.
+REPLAYED_REASONING_HEAD = "analysis"
+REPLAYED_REASONING_TAILS = ("assistantanalysis", "assistantcommentary", "assistant")
+
+
+def _replayed_reasoning_head(text: str) -> bool:
+    """Whether ``text`` opens with the parser's leftover channel name: "analysis" glued to a non-space character, and
+    not to a second "analysis", which would leave the cut text open to another cut."""
+    rest = text[len(REPLAYED_REASONING_HEAD) :]
+    return (
+        text.startswith(REPLAYED_REASONING_HEAD)
+        and rest[:1] != ""
+        and not rest[:1].isspace()
+        and not rest.startswith(REPLAYED_REASONING_HEAD)
+    )
+
+
+def _replayed_reasoning_tail(text: str) -> str | None:
+    """The parser's leftover role and channel names at the very end of ``text``, or None. A bare "assistant" counts
+    only glued to the text before it or as the whole text, so reasoning that ends on the word after a space keeps it."""
+    for tail in REPLAYED_REASONING_TAILS:
+        if not text.endswith(tail):
+            continue
+        before = text[: -len(tail)]
+        if tail == "assistant" and before[-1:].isspace():
+            return None
+        return tail
+    return None
+
+
+def strip_reasoning_channel_names(text: str) -> str:
+    """``text`` without one leading parser "analysis" and one trailing "assistant", "assistantanalysis" or
+    "assistantcommentary", and the whitespace around them; unchanged when it has neither. A marker is cut only when
+    the text left after the cut has no marker of the same kind, so a second pass changes nothing."""
+    cut = text.strip()
+    changed = False
+    if _replayed_reasoning_head(cut):
+        cut = cut[len(REPLAYED_REASONING_HEAD) :].lstrip()
+        changed = True
+    tail = _replayed_reasoning_tail(cut)
+    if tail is not None:
+        rest = cut[: -len(tail)].rstrip()
+        if _replayed_reasoning_tail(rest) is None:
+            cut = rest
+            changed = True
+    return cut if changed else text
+
+
 def _expected_argument(parameter: ToolParameter) -> str:
     kind = f"one of {', '.join(parameter.enum)}" if parameter.enum else parameter.type
     return f"{kind} (required)" if parameter.required else kind
@@ -318,7 +399,13 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
 
     # gtm_bench's Limits.max_turns: max_turns - 1 research turns and one to answer.
     DEFAULT_MAX_TURNS = 12
-    SHAPING_COMPONENTS = (BELOW_CHANCE_COMPONENT,)
+    SHAPING_COMPONENTS = (
+        BELOW_CHANCE_COMPONENT,
+        PROGRESS_CREDIT_COMPONENT,
+        DISCOVERY_COMPONENT,
+        PADDING_PENALTY_COMPONENT,
+        REPEAT_PENALTY_COMPONENT,
+    )
     requires_answer = True
 
     # Tool results are JSON strings whatever happened, so a priced success would pay for misses and refusals alike.
@@ -369,6 +456,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         tool_call_timeout_s: float = 120.0,
         keep_tool_results: int | None = None,
         elided_result_chars: int = DEFAULT_ELIDED_RESULT_CHARS,
+        elided_job_urls: int = DEFAULT_ELIDED_JOB_URLS,
         context_budget_tokens: int | None = None,
         budget_wrap_up_frac: float = DEFAULT_BUDGET_WRAP_UP_FRAC,
         slice_by_task: bool = False,
@@ -378,6 +466,19 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         job_board_function_filter: bool | str = False,
         neutral_backed_extras: Sequence[str] = (),
         neutral_extra_backing: str = "named",
+        gold_gated_share: Sequence[str] = (),
+        team_unbacked_gold_credit: float = EVIDENCE_UNSUPPORTED_CREDIT,
+        amount_near_company: Sequence[str] = (),
+        count_near_shown: Sequence[str] = (),
+        progress_credit: Mapping[str, float] | None = None,
+        discovery_weight: float = 0.0,
+        padding_penalty: float = 0.0,
+        padding_penalty_cap: float = 0.2,
+        padding_penalty_rules: Sequence[str] = tuple(DISCOVERY_RULES),
+        repeat_penalty: float = 0.0,
+        repeat_penalty_cap: float = 0.1,
+        clean_replayed_reasoning: bool = False,
+        fit_job_board_pages: bool = False,
         **kwargs,
     ):
         """``tool_mode``: ``replay`` serves only recorded results (a miss answers "not in snapshot"), ``record`` calls
@@ -402,10 +503,14 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         before the switch existed, ``v2`` carries the tool fixes (job-board paging, counts and keyword reading, lenient
         dates, clearer errors). ``fetch_deadline_s`` bounds one ``fetch_page``, redirects and the render included.
         ``render_fallback`` false never calls Jina Reader; under Pause or Rewind the provider's page copy then stands in
-        for a blocked or empty plain fetch. ``tool_call_timeout_s`` bounds every tool call: past it the call answers a
+        for a blocked or empty plain fetch, and fetch_page's description, its ``render`` argument and the default system
+        prompt promise no browser load. ``tool_call_timeout_s`` bounds every tool call: past it the call answers a
         timeout error and its thread is abandoned to a pool of ``TOOL_CALL_WORKERS``. ``keep_tool_results``: tool
         results each prompt shows whole, the most recent ones; older ones become gtm_bench's stub with
-        ``elided_result_chars`` of their text (``None`` or 0 shows all). ``context_budget_tokens``: a research turn whose
+        ``elided_result_chars`` of their text (``None`` or 0 shows all). ``elided_job_urls``: a shortened
+        search_job_board result also keeps the title and url of its first this many listed jobs, so the answer can cite
+        postings without searching again (default context_budget's ``DEFAULT_ELIDED_JOB_URLS``, 25, a whole page); 0 is
+        gtm_bench's stub without them, as runs before this setting saw. ``context_budget_tokens``: a research turn whose
         next prompt passes it in tokens leads into the answer turns, and one past ``budget_wrap_up_frac`` of it gets
         the wrap-up notice once (``None`` or 0 = no budget). ``slice_by_task``: each episode also carries a ``task``
         slice of its row's ``task_id``, so the trainer logs ``task/<task_id>/reward``, ``/count`` and the other sliced
@@ -429,7 +534,40 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         ``neutral_extra_backing`` (grading's ``NEUTRAL_EXTRA_BACKINGS``) picks which backed extras: ``named`` every one
         the usual check backs, ``dated`` only one whose backing text also writes a year the prompt names,
         ``prompt_filters`` only one whose backing text shows, near the item, the date window, headquarters place and
-        round stage the prompt states. Empty grades as before."""
+        round stage the prompt states. Empty grades as before. ``gold_gated_share`` (grading's
+        ``GOLD_GATED_SHARE_RULES``): under ``evidence_credit`` on, those rules' share term counts only when the reply
+        matches at least one gold item; empty grades as before. ``team_unbacked_gold_credit``: under ``evidence_credit``
+        on, the recall credit of a found gold team no shown text backs, for team_tech and team_tech_norm (grading's
+        ``EVIDENCE_UNSUPPORTED_CREDIT``, 0.25, when unset). ``amount_near_company`` (grading's
+        ``AMOUNT_NEAR_COMPANY_RULES``): under ``evidence_credit`` on, those rules back a company only with an amount
+        written near its name, reading the €, £ and ₹ marks of shown pages; empty grades as before.
+        ``count_near_shown`` (grading's ``COUNT_NEAR_SHOWN_RULES``): under ``evidence_credit`` on, those hiring rules
+        back a stated count only when it is within grading's ``COUNT_NEAR_SHOWN_RATIO`` either way of a count a
+        job-board call for that company returned for its query (a match total, such a total summed over the call's
+        distinct queries, or a count of distinct postings it listed); empty grades as before.
+        ``progress_credit`` (rules of grading's ``PROGRESS_RULES`` -> weight w in [0, 1]), training only: needs
+        ``evidence_credit`` on; an answered episode of a named rule earns the shaping component ``progress_credit`` =
+        w x grading's ``progress_share`` x (1 - score) beside its score, so the reward stays at most 1 and listing a
+        gold item always pays more than only finding it. The score (``outcome/score``, ``reward/objective``) is
+        unchanged, and each such episode logs ``episode/progress``. Unset or empty grades as before; an eval recipe
+        leaves it unset so its reward is the plain score. ``discovery_weight`` (w in [0, 1]), training only: an episode
+        of a rule in grading's ``DISCOVERY_RULES`` (funding_screen, mna_screen, the open_stack rules) whose reply parses
+        earns the shaping component ``discovery`` = w x (objective term weight x grading's ``discovery_share`` - the
+        priced score), so its reward is (1 - w) x score + w x share; the share reads only fetch_page results.
+        ``padding_penalty`` (per item, >= 0) and ``padding_penalty_cap``, training only, need ``evidence_credit`` on:
+        an episode of a rule in ``padding_penalty_rules`` (grading's ``PADDING_RULES``) pays the shaping component
+        ``padding_penalty`` = -min(cap, penalty x the evidence grade's unsupported extras). ``repeat_penalty`` and
+        ``repeat_penalty_cap``, training only, every rule: -min(cap, penalty x call_history's ``repeated_calls``), a
+        call identical to an earlier one whose good result was still whole in the prompt. Neither penalty takes the
+        grade's reward (priced score and grade shaping) below 0. Each logs ``episode/discovery_share``,
+        ``episode/padded_items`` or ``episode/repeat_calls``; ``outcome/score`` stays the plain score, and at 0 each is
+        off. ``clean_replayed_reasoning``: the reasoning later prompts
+        replay (``keep_reasoning_across_turns`` or ``carry_reasoning``) loses the channel and role names the reasoning
+        parser leaves at its ends (:func:`strip_reasoning_channel_names`); the turn's own reasoning, tokens and grade
+        are unchanged. Needs one of those two settings; off replays the text as parsed. ``fit_job_board_pages``: a
+        search_job_board result longer than ``max_observation_chars`` has its jobs' snippets shortened evenly, then
+        jobs dropped from the end, until the whole JSON fits (:func:`result_views.fit_job_board_page`), instead of being
+        cut mid-JSON; off cuts it as before."""
         owner = type(self).__name__
         if tool_mode not in TOOL_MODES:
             raise ValueError(f"{owner}: tool_mode must be one of {', '.join(TOOL_MODES)}, got {tool_mode!r}")
@@ -461,13 +599,15 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             final_answer_turn=final_answer_turn,
             answer_turn_tools=answer_turn_tools,
             keep_reasoning_across_turns=keep_reasoning_across_turns,
+            clean_replayed_reasoning=clean_replayed_reasoning,
+            fit_job_board_pages=fit_job_board_pages,
         )
         require_int(owner, ge=0, answer_retries=answer_retries)
         if keep_tool_results is not None:
             require_int(owner, ge=0, why=" (0 = every result whole)", keep_tool_results=keep_tool_results)
         if context_budget_tokens is not None:
             require_int(owner, ge=0, why=" (0 = no budget)", context_budget_tokens=context_budget_tokens)
-        require_int(owner, ge=0, elided_result_chars=elided_result_chars)
+        require_int(owner, ge=0, elided_result_chars=elided_result_chars, elided_job_urls=elided_job_urls)
         require_finite(owner, gt=0, le=1, budget_wrap_up_frac=budget_wrap_up_frac)
         if context_budget_tokens and not final_answer_turn:
             raise ValueError(
@@ -484,6 +624,11 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             raise ValueError(
                 f"{owner}: keep_reasoning_across_turns already carries every tool-calling turn's reasoning; drop "
                 "carry_reasoning, which carries only the last turn's through the chat template"
+            )
+        if clean_replayed_reasoning and not (keep_reasoning_across_turns or kwargs.get("carry_reasoning")):
+            raise ValueError(
+                f"{owner}: clean_replayed_reasoning cleans reasoning that later prompts replay, and with neither "
+                "keep_reasoning_across_turns nor carry_reasoning none is replayed; set one or drop it"
             )
         if tool_view not in TOOL_VIEWS:
             raise ValueError(f"{owner}: tool_view must be one of {', '.join(TOOL_VIEWS)}, got {tool_view!r}")
@@ -504,6 +649,12 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         try:
             function_filter = function_filter_mode(job_board_function_filter)
             neutral_rules = check_neutral_backed_extras(neutral_backed_extras, neutral_extra_backing)
+            gated_rules = check_gold_gated_share(gold_gated_share)
+            team_unbacked = check_team_unbacked_gold_credit(team_unbacked_gold_credit)
+            near_rules = check_amount_near_company(amount_near_company)
+            count_rules = check_count_near_shown(count_near_shown)
+            progress_weights = check_progress_credit(progress_credit or {})
+            padding_rules = check_padding_rules(padding_penalty_rules)
         except ValueError as exc:
             raise ValueError(f"{owner}: {exc}") from None
         if function_filter != "off" and tool_view != "v2":
@@ -515,6 +666,17 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if evidence_credit not in EVIDENCE_CREDIT_MODES:
             raise ValueError(
                 f"{owner}: evidence_credit must be one of {', '.join(EVIDENCE_CREDIT_MODES)}, got {evidence_credit!r}"
+            )
+        if progress_weights and evidence_credit != "on":
+            raise ValueError(f"{owner}: progress_credit reads the episode's evidence, so it needs evidence_credit: on")
+        require_finite(owner, ge=0, le=1, discovery_weight=discovery_weight)
+        require_finite(owner, ge=0, padding_penalty=padding_penalty, repeat_penalty=repeat_penalty)
+        require_finite(
+            owner, ge=0, le=1, padding_penalty_cap=padding_penalty_cap, repeat_penalty_cap=repeat_penalty_cap
+        )
+        if padding_penalty and evidence_credit != "on":
+            raise ValueError(
+                f"{owner}: padding_penalty counts the evidence grade's unsupported extras, so it needs evidence_credit: on"
             )
         require_finite(owner, gt=0, le=1, hiring_near_credit=hiring_near_credit)
         if tool_call_timeout_s <= max(job_board_budget_s, fetch_deadline_s):
@@ -559,9 +721,22 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         # Starts no thread until the first call.
         self._tool_call_pool = ThreadPoolExecutor(TOOL_CALL_WORKERS, thread_name_prefix="gtm-tool-call")
         self.tool_view = tool_view
+        self.render_fallback = render_fallback
+        self.fit_job_board_pages = fit_job_board_pages
         self.job_board_function_filter = function_filter
         self.neutral_backed_extras = neutral_rules
         self.neutral_extra_backing = neutral_extra_backing
+        self.gold_gated_share = gated_rules
+        self.team_unbacked_gold_credit = team_unbacked
+        self.amount_near_company = near_rules
+        self.count_near_shown = count_rules
+        self.progress_credit = progress_weights
+        self.discovery_weight = float(discovery_weight)
+        self.padding_penalty = float(padding_penalty)
+        self.padding_penalty_cap = float(padding_penalty_cap)
+        self.padding_penalty_rules = padding_rules
+        self.repeat_penalty = float(repeat_penalty)
+        self.repeat_penalty_cap = float(repeat_penalty_cap)
         # The live tools' disk cache, where v2 finds the board a live search_job_board call just read.
         self._board_cache = DiskCache(self.live_settings.cache_dir)
         self.provider_fetch = provider_fetch
@@ -575,8 +750,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         self.reasoning_effort_research = reasoning_effort_research
         self.reasoning_effort_answer = reasoning_effort_answer
         self.keep_reasoning_across_turns = keep_reasoning_across_turns
+        self.clean_replayed_reasoning = clean_replayed_reasoning
         self.keep_tool_results = keep_tool_results or None
         self.elided_result_chars = elided_result_chars
+        self.elided_job_urls = elided_job_urls
         self.context_budget_tokens = context_budget_tokens or None
         self.budget_wrap_up_frac = float(budget_wrap_up_frac)
         self.slice_by_task = slice_by_task
@@ -591,7 +768,9 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         self._registry_without_function = self._build_registry(False) if function_filter == "per_task" else None
         super().__init__(
             tool_registry=self._build_registry(function_filter != "off"),
-            system_prompt=SYSTEM_PROMPT if system_prompt is None else system_prompt,
+            system_prompt=(SYSTEM_PROMPT if render_fallback else RENDER_OFF_SYSTEM_PROMPT)
+            if system_prompt is None
+            else system_prompt,
             **kwargs,
         )
 
@@ -607,8 +786,8 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         return trajectory is not None and bool(trajectory.info.get(FUNCTION_FILTER_KEY))
 
     def _build_registry(self, function_filter: bool) -> NativeToolRegistry:
-        descriptions = tool_descriptions(self.limits, self.tool_view, function_filter)
-        schemas = tool_parameters(self.tool_view, function_filter)
+        descriptions = tool_descriptions(self.limits, self.tool_view, function_filter, self.render_fallback)
+        schemas = tool_parameters(self.tool_view, function_filter, self.render_fallback)
         handlers = {
             WEB_SEARCH: self._bounded(WEB_SEARCH, self._web_search),
             FETCH_PAGE: self._bounded(FETCH_PAGE, self._fetch_page),
@@ -762,11 +941,16 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
                 board_jobs,
                 self._episode_function_filter(self.active_trajectory()),
             )
-            return json.dumps(cut_job_snippets(result, self.limits), ensure_ascii=False)
+            return json.dumps(self._fitted(name, cut_job_snippets(result, self.limits)), ensure_ascii=False)
         view = view_result(name, args, self._run_tool(name, recording_args(name, args)), self.limits)
         if self.tool_view == "v2" and name == WEB_SEARCH:
             view = max_results_note(args, view)
-        return json.dumps(view, ensure_ascii=False)
+        return json.dumps(self._fitted(name, view), ensure_ascii=False)
+
+    def _fitted(self, name: str, view: dict[str, Any]) -> dict[str, Any]:
+        if name != SEARCH_JOB_BOARD or not self.fit_job_board_pages:
+            return view
+        return fit_job_board_page(view, self.max_observation_chars)
 
     def _run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """One call to the recorded tool layer, counted in the episode's info."""
@@ -904,11 +1088,12 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
 
     @property
     def rewrites_history_in_view(self) -> bool:
-        """A tool-less answer turn, a per-turn level, carried reasoning and shortened old results each give a turn a
-        prompt that one render of the whole trajectory cannot reproduce."""
+        """A tool-less answer turn, a per-turn level, carried or cleaned reasoning and shortened old results each give a
+        turn a prompt that one render of the whole trajectory cannot reproduce."""
         return (
             (self.has_answer_turn() and not self.answer_turn_tools)
             or self.keep_reasoning_across_turns
+            or self.clean_replayed_reasoning
             or self.reasoning_effort_research is not None
             or self.reasoning_effort_answer is not None
             or self.keep_tool_results is not None
@@ -925,7 +1110,16 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
     def observation_view(self, messages: Sequence[Message]) -> list[Message]:
         """Under ``keep_reasoning_across_turns``, each tool-calling turn's reasoning moves into its text, which the
         harmony template writes as the analysis message before the call. Under ``keep_tool_results``, tool results
-        older than the last ones of ``messages`` become stubs, so a prefix's view is the prompt its next turn sampled."""
+        older than the last ones of ``messages`` become stubs, so a prefix's view is the prompt its next turn sampled.
+        Under ``clean_replayed_reasoning`` the replayed reasoning is :func:`strip_reasoning_channel_names`'s;
+        ``messages`` are not changed."""
+        if self.clean_replayed_reasoning:
+            messages = [
+                dataclasses.replace(m, thinking=strip_reasoning_channel_names(m.thinking) or None)
+                if m.role == "assistant" and m.thinking
+                else m
+                for m in messages
+            ]
         if self.keep_reasoning_across_turns:
             kept = [
                 dataclasses.replace(m, content=_with_reasoning(m.thinking, m.content))
@@ -938,7 +1132,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             view = super().observation_view(messages)
         if self.keep_tool_results is None:
             return view
-        return elide_tool_results(view, self.keep_tool_results, self.elided_result_chars)
+        return elide_tool_results(view, self.keep_tool_results, self.elided_result_chars, self.elided_job_urls)
 
     def next_prompt_tokens(self, messages: Sequence[Message]) -> int:
         """Tokens of the prompt the turn after ``messages`` will see: the engine's count of the last assistant turn's
@@ -1187,6 +1381,10 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
                 hiring_near_credit=self.hiring_near_credit,
                 neutral_backed_extras=self.neutral_backed_extras,
                 neutral_extra_backing=self.neutral_extra_backing,
+                gold_gated_share=self.gold_gated_share,
+                team_unbacked_gold_credit=self.team_unbacked_gold_credit,
+                amount_near_company=self.amount_near_company,
+                count_near_shown=self.count_near_shown,
             )
         except (ValueError, TypeError, KeyError) as exc:
             return self._invalid_grade(trajectory, f"gold_error: {rule}: {type(exc).__name__}: {exc}"[:300])
@@ -1204,7 +1402,56 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             if rule in self.neutral_backed_extras:
                 parts["neutral_extras"] = float((result.breakdown.get("evidence") or {}).get("neutral_extras") or 0)
             trajectory.info[GRADE_KEY]["evidence"] = parts
-        return self._signed_grade(result.score)
+        episode_grade = self._signed_grade(result.score)
+        weight = self.progress_credit.get(rule)
+        if weight is not None and self._grades_evidence(rule):
+            share = progress_share(rule, predicted, gold, shown["evidence"], shown["prompt"])
+            trajectory.info[GRADE_KEY]["progress"] = share
+            term = self.objective_term
+            credit = (term.weight if term is not None else 0.0) * weight * share * (1.0 - max(0.0, result.score))
+            episode_grade = EpisodeGrade(
+                episode_grade.objective, {**episode_grade.shaping, PROGRESS_CREDIT_COMPONENT: credit}
+            )
+        return self._with_training_terms(trajectory, rule, predicted, gold, result.breakdown, episode_grade)
+
+    def _with_training_terms(
+        self,
+        trajectory: Trajectory,
+        rule: str,
+        predicted: Any,
+        gold: Any,
+        breakdown: dict[str, Any],
+        episode_grade: EpisodeGrade,
+    ) -> EpisodeGrade:
+        """``episode_grade`` with the discovery term and the padding and repeat penalties the settings turn on for
+        ``rule``, each recorded in the episode's grade; unchanged when all are off."""
+        graded = trajectory.info[GRADE_KEY]
+        shaping = dict(episode_grade.shaping)
+        term = self.objective_term
+        priced = term.price(episode_grade.objective) if term is not None else 0.0
+        reads_calls = self.discovery_weight or self.repeat_penalty
+        calls = episode_calls(trajectory.messages, (DROPPED_CALL_RESULT,)) if reads_calls else []
+        if self.discovery_weight and rule in DISCOVERY_RULES and isinstance(predicted, dict):
+            share = discovery_share(rule, gold, fetched_contents(calls), self._task_prompt(trajectory))
+            if share is not None:
+                graded["discovery"] = share
+                found = (term.weight if term is not None else 0.0) * share
+                shaping[DISCOVERY_COMPONENT] = self.discovery_weight * (found - priced)
+        reward = priced + sum(shaping.values())
+        if self.padding_penalty and rule in self.padding_penalty_rules and self._grades_evidence(rule):
+            padded = int((breakdown.get("evidence") or {}).get("unsupported_extras") or 0)
+            graded["padded_items"] = padded
+            cut = min(self.padding_penalty_cap, self.padding_penalty * padded, max(0.0, reward))
+            shaping[PADDING_PENALTY_COMPONENT] = -cut if cut else 0.0
+            reward -= cut
+        if self.repeat_penalty:
+            repeats = len(repeated_calls(trajectory.messages, calls, self.keep_tool_results))
+            graded["repeats"] = repeats
+            cut = min(self.repeat_penalty_cap, self.repeat_penalty * repeats, max(0.0, reward))
+            shaping[REPEAT_PENALTY_COMPONENT] = -cut if cut else 0.0
+        if shaping == episode_grade.shaping:
+            return episode_grade
+        return EpisodeGrade(episode_grade.objective, shaping)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
         metrics = super().rollout_metrics(trajectory)
@@ -1238,6 +1485,15 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             if "neutral_extras" in evidence:
                 metrics["episode/neutral_extras"] = evidence["neutral_extras"]
             metrics["episode/evidence_credit"] = evidence["share"]
+        if "progress" in graded:
+            metrics["episode/progress"] = float(graded["progress"])
+        for key, metric in (
+            ("discovery", "episode/discovery_share"),
+            ("padded_items", "episode/padded_items"),
+            ("repeats", "episode/repeat_calls"),
+        ):
+            if key in graded:
+                metrics[metric] = float(graded[key])
         if QUOTA_REMAINING_KEY in trajectory.info:
             metrics["episode/search_quota_remaining"] = float(trajectory.info[QUOTA_REMAINING_KEY])
         metrics.update(tool_latency_metrics(trajectory.info.get(TOOL_LATENCIES_KEY) or {}))

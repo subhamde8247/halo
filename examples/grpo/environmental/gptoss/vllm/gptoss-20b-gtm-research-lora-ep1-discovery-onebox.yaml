@@ -1,0 +1,222 @@
+# discovery_v1 GRPO in one Modal container: config discovery_v1 of subham8247/gtm-research-rl (halo-gtm
+# data/proposed_discovery_v1). Its train split is a fixed 150-step schedule (schedule.csv, 1,200 rows), 8 tasks a step
+# in order, drawn from mixed_v1's train pool plus 60 mna_screen tasks. Its test split is the eval tasks the
+# discovery_eval kind scores. shuffle_dataset: false makes the trainer read the rows in that order, so dataset rows
+# 8k..8k+7 are one step's round.
+# Apart from the dataset and 150 steps, this is the mixed recipe as the mixed run trained it (clean_replayed_reasoning
+# on, which that run set with --env-set), plus the training-only terms of the gtm_research environment:
+# discovery_weight, padding_penalty and repeat_penalty. progress_credit keeps only team_tech_norm, since
+# discovery_weight already pays funding rounds the pages named. The eval recipe leaves all of these out.
+# It is meant to start from a mixed checkpoint's adapters: run.sh discovery --resume-run <mixed run> --resume-checkpoint
+# checkpoint-N --warm-start. A warm start loads only the adapters, so the step count, optimizer, warmup and data
+# position start fresh on this dataset. Learning rate 1e-5 with a warmup of 3 steps.
+# No eval runs inside this run, for the reason the ttfs recipe gives. The discovery_eval kind scores a checkpoint:
+# run.sh discovery_eval --resume-run <this run> --resume-checkpoint checkpoint-N --warm-start.
+# Layout as mixed: 5 B300s, the server (TP=1) on GPU 0 and 4 trainer ranks on GPUs 1-4, 1 x 16 x 4 = 64 episodes a
+# step = 8 tasks x 8 samples. Launch with examples/grpo/environmental/gtm-research/modal/run.sh discovery.
+
+# --- Model ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: eager         # Hopper's value; the Blackwell launcher overrides it with flash_attention_4
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+# --- Parallelism ---
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+# --- LoRA (the parser's defaults: r=16, alpha=32; gradient checkpointing on, which eager needs) ---
+use_peft: true
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_up_proj
+- down_proj
+merge_expert_lora_on_save: false   # adapter-only saves; true writes a ~42 GB merged model per save
+
+# --- Environment ---
+environment_type: gtm_research
+max_turns: 30                      # 29 research turns and the answer turn
+environment_kwargs:
+  # Tools search Linkup Pause, a frozen web index (LINKUP_PAUSE_API_KEY), so the same query gets the same hits in every
+  # rollout and step. snapshot_dir is a cache on local disk that every rollout actor of the run reads and records into:
+  # a call made once replays after that, and each entry lands through a temporary file and a rename, so racing actors
+  # never leave half a file. hf_jobs/trainer.sh points it at a directory of its own per run.
+  tool_mode: replay-or-live
+  search_provider: linkup_pause
+  snapshot_dir: /tmp/halo/gtm-research-snapshot-cache/env-grpo-oss-20b-gtm-research-lora-ep1-discovery-onebox
+  search_requests_per_minute: 2400 # 40 a second shared by all actors on the host; Pause allows 100 per key
+  provider_fetch: true             # fetch_page of a URL a Pause search returned reads Pause's copy; others fetch live
+  render_fallback: false           # no Jina Reader: Jina is not a competition partner
+  tool_view: v2
+  frozen_boards_repo: subham8247/gtm-research-frozen-boards   # job-board reads answer from boards frozen 2026-12-05
+  # Tavily instead (TAVILY_API_KEY): live search at 30 a minute, which 32 rollouts wait on, and the Jina render of
+  # blocked pages. A web_search key names its provider, so the two never share cached searches:
+  # search_provider: tavily
+  # snapshot_dir: /tmp/halo/gtm-research-snapshot-cache/env-grpo-oss-20b-gtm-research-lora-ep1-discovery-onebox-tavily
+  # search_requests_per_minute: 30
+  # render_fallback: true
+  # Replay only, no key and no network (a miss answers "not in snapshot"):
+  # tool_mode: replay
+  # snapshot_repo: subham8247/gtm-research-web-snapshot   # and drop snapshot_dir
+  reasoning_effort: low
+  reasoning_effort_research: medium   # research turns think at medium; the answer turn stays low
+  reasoning_effort_answer: low
+  keep_reasoning_across_turns: true
+  max_observation_chars: 12000     # backstop over the per-tool cuts below
+  fit_job_board_pages: true        # a job-board page over the cap loses snippet text, then whole jobs, never half a job
+  fetch_page_chars: 6000
+  search_snippet_chars: 400
+  job_board_jobs: 25
+  job_snippet_chars: 200
+  max_tool_calls_per_turn: 3
+  tool_success_reward: 0.0
+  tool_error_penalty: 0.05
+  no_tool_use_penalty: 0.1
+  final_answer_turn: true          # turn 30 answers with no tools offered; one retry (turn 31) when it gives no answer
+  # The two budgets below guard the server's 65,536-token window, which does not change with max_turns, so they keep
+  # overfit8_main's values, set for the same 30 turns. 29 whole results (about 4,100 characters each, up to the
+  # 12,000-character cap) run from about 35k to about 100k tokens; the 16 most recent stay whole, which covers every
+  # result an episode saw under max_turns 16, and older ones become 200-character stubs.
+  keep_tool_results: 16
+  # A research turn whose next prompt passes 42,000 tokens leads into the answer turn. The answer turn's prompt can be
+  # that plus one turn's output (4,096) and three capped results (about 10,300), and the retry adds two more turns'
+  # output, so the worst case stays under 65,536. The wrap-up notice goes out once past 85% of it.
+  context_budget_tokens: 42000
+  budget_wrap_up_frac: 0.85
+  turn_overflow_penalty: 0.2       # an episode whose answer turns give no answer scores the floor and pays this
+  length_cutoff_penalty: 0.05
+  max_length_cutoff_recoveries: 2
+  hiring_order_gate: near           # order credit only for pairs whose two counts are near gold
+  evidence_credit: "on"             # credit for items the episode's own tool results back; logs supported_items,
+                                    # unsupported_extras and evidence_credit per family
+  # Training only, needs evidence_credit on: w x progress x (1 - score) for gold items the research found but the
+  # answer missed, logged as reward/progress_credit. Team tech only: discovery_weight below pays funding.
+  progress_credit: {team_tech_norm: 0.10}
+  # Training only. Funding, M&A and open_stack rewards become 0.5 x score + 0.5 x the share of gold items a fetched
+  # page named (with the acquirer or company for M&A and open_stack), logged as reward/discovery.
+  discovery_weight: 0.5
+  # Training only: 0.02 off for each listed item gold does not hold and no tool result backs, at most 0.2, on funding,
+  # M&A and open_stack (reward/padding_penalty).
+  padding_penalty: 0.02
+  padding_penalty_cap: 0.2
+  # Training only: 0.01 off for each call repeating one whose result was still whole in the prompt, at most 0.1
+  # (reward/repeat_penalty). Neither penalty takes the grade's reward below 0.
+  repeat_penalty: 0.01
+  repeat_penalty_cap: 0.1
+  hiring_near_credit: 0.25          # count credit both companies of a pair need for order credit (default 0.5)
+  # As the main arm: search_job_board offers the function filter only on rows whose job_board_function_filter is true
+  # (73 of the 150 hiring slots); team_tech, funding, open_stack and tech_presence rows leave it empty, which is off.
+  # The column is in context_fields below.
+  job_board_function_filter: per_task
+  # A hiring count is backed only when it is within 1.41x either way of a count a job-board call for that company
+  # returned for its query, so a small guess below the shown figures earns no evidence credit. Every hiring row of
+  # mixed_v1 grades under hiring_rank_range_tied.
+  count_near_shown: [hiring_rank_range_tied]
+  # The main arm's free funding and M&A extras: a backed extra costs nothing when its shown text also matches the
+  # prompt's filters (date window, headquarters place, round stage).
+  neutral_backed_extras: [funding_screen, mna_screen]
+  neutral_extra_backing: prompt_filters
+  # The share term of these rules counts only when the reply matches at least one gold item, so an answer with no
+  # gold hit gets no share credit.
+  gold_gated_share: [team_tech, team_tech_norm, funding_screen]
+  # The recall credit of a found gold team that no tool result backs (default 0.25).
+  team_unbacked_gold_credit: 0.5
+  # A funding page backs a listed company only with an amount written within 150 characters of its name, and its
+  # €, £ and ₹ amounts count.
+  amount_near_company: [funding_screen]
+  slice_by_task: true               # task/<task_id>/{count,reward,solve_rate} every step, beside the family slices
+  clean_replayed_reasoning: true    # the mixed run's setting (--env-set there); replayed reasoning loses parser tags
+
+rewards:
+- source: environment
+
+# --- Ray Workers ---
+# The budget is per node, split over its 4 trainer ranks: 24 actors a rank (the 96 the overfit32 run used).
+rollout_actor_budget: 96
+max_concurrent_rollouts: 32        # per rank; a round is 16 rows a rank, so it never binds
+
+# --- vLLM Servers ---
+rollout_server_configs:
+- url: "http://localhost:8000"
+  group_port: 51216
+request_timeout: 300.0
+episode_timeout: 900
+
+# --- Rollout Generation ---
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 4096
+rollout_max_episode_tokens: 22500   # ttfs's 15,000 at 20 turns x 30/20, overfit8_main's value at 30 turns
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+
+enable_prefetch: true              # the next step's rollouts run while this step trains; they are one step stale
+prefetch_depth: 1
+
+# --- Dataset ---
+# Built by scripts/before_training/build_gtm_research_dataset.py --gtm_bench <checkout> from the gtm_bench task set
+# examples/grpo/environmental/gtm-research/task_set.env names (GTM_TASK_SET): prompt (the ask), answer
+# (gold JSON), family, task_id, grading_rule and answer_format_block, which the environment appends to the system prompt.
+# Two rules score -1 to 1, so the reward and outcome/score can be negative; outcome/solve_rate counts scores of 1.
+dataset:
+# The arm config of data/proposed_discovery_v1 (build_discovery_v1.py): train is schedule.csv's 1,200 rows in order
+# (150 steps x 8), test is eval.csv's rows, unread here.
+- subham8247/gtm-research-rl:discovery_v1
+context_fields: [family, task_id, grading_rule, answer_format_block, job_board_function_filter]
+shuffle_dataset: false             # the rows are laid out step by step; TRL's RepeatSampler then reads them in order
+
+# --- GRPO objective ---
+num_generations: 8
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+scale_rewards_std_floor: 0.2
+routing_replay: rollout
+scale_rewards: batch
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16    # dp 4 x 16 = 64 episodes: all 8 tasks x 8 samples per step, 2 groups a rank
+max_steps: 150                     # 1,200 rows / 8 a step: the schedule
+learning_rate: 1.0e-05
+# learning_rate: 6.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 3
+packed_microbatch_tokens: 32768    # the overfit32 run's launcher override, here in the recipe
+
+# --- Optimization ---
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-oss-20b-gtm-research-lora-ep1-discovery-onebox
+# Halo rotates by count only (the newest save_total_limit), so this keeps every save for discovery_eval.
+save_steps: 5                      # 30 saves (steps 5..150), every one kept; a wall-cap stop loses up to 4 steps
+save_total_limit: 30
+
+# --- Eval: none in this run (see the header). eval_strategy stays at the parser's "no" and eval_on_start at false;
+# discovery_eval scores a checkpoint, each a multiple of save_steps. ---
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true             # where each step's time goes: phase_time/<phase>_s
+enable_efficiency_metrics: true   # step time, tokens/s and peak_allocated_gb per step
+adapter_norm_steps: 1             # adapter/lora_B_norm and the rest every step: how far the adapter moved from B = 0

@@ -1,18 +1,6 @@
 # gtm_research on Modal
 
-`gtm_research_modal.py` runs the first GPU stage of the gtm_research work on Modal H100s: two evals of the base model and two short training runs. It follows [Running Halo on Modal](../../../../../human-docs/modal.md): Halo's prebuilt images from ECR Public pinned to `1.3.0`, `.entrypoint([])`, the Volume `halo-runs` (v2) at `/mnt/halo`, `volume.commit()` before a function returns, and on the vLLM image Modal's client installed into the image with the image's `PYTHONPATH` kept.
-
-The cookbook has no Modal recipe for environmental GRPO, because the rollout server runs on the vLLM image and the trainer on the training image. This file runs them as two functions that reach each other over Modal's private IPv6 network (`i6pn`), the way the HuggingFace Jobs recipe runs two jobs in one network group. The eval jobs use the same split: a GPU server and a CPU client that runs `eval.sh`. Both images run this checkout's code, mounted at `/opt/halo-gtm`, since the images' own Halo 1.3.0 has no `gtm_research`.
-
-## Networking
-
-Modal's [cluster networking guide](https://modal.com/docs/guide/private-networking) says i6pn traffic stays inside one workspace and that i6pn "is however region-scoped functionality": only i6pn containers in the same region reach each other, and `@modal.clustered` pins both region and cloud to keep its containers connected. Unpinned, our two probe containers resolved their addresses but the connection timed out. So every i6pn function here runs in `I6PN_REGION` (`us-east`) on `I6PN_CLOUD` (`oci`), set once at the top of the script. Region selection is on the Starter plan and bills 1.75x base price for a narrow region like `us-east`, 1.15x for a broad one like `us` ([region selection](https://modal.com/docs/guide/region-selection)); a broad region can still put the two sides in different narrow regions. The cloud pin is our reading of the clustered note, not a documented requirement, and it narrows H100 capacity; drop it if `net_probe` passes without it.
-
-`net_probe` prints both containers' `MODAL_REGION`, `MODAL_CLOUD_PROVIDER`, i6pn IPv6 address and IPv4 addresses, then retries each port for 60 s, so a failing run still shows why. It also tries the listener's IPv4 addresses: Halo's weight-sync client resolves a server to IPv4 and its rendezvous store listens on IPv4 only (`halo/weight_sync/clients/base.py`, `halo/weight_sync/transport/rendezvous.py`), so the training jobs need an IPv4 path between the two containers, which the server's published `http://[ipv6]:8000` URL does not give them yet.
-
-The eval jobs take `--transport tunnel` as a second path. The server exposes port 8000 through [`modal.forward`](https://modal.com/docs/guide/tunnels), a public HTTPS URL at no extra charge, and vLLM requires a random API key made for the run (`--api-key`); the client gets it as `VLLM_API_KEY`, which `eval_env.py` reads as its `--api_key` default. Nothing is pinned, so it runs at base price. The key guards vLLM's OpenAI routes under `/v1`; I have not checked whether it also guards `/health` and `/metrics`, so the script sends it to `/metrics` either way. `tunnel_probe` checks the same path on two CPU containers.
-
-Training cannot use a tunnel: the trainer and each server dial each other for NCCL weight sync on port 51216, and a tunnel only exposes one container's port through Modal's relays. The way around that is one GPU container holding both stacks, with weight sync on localhost: `gtm_grpo_onebox.py`, below.
+This folder runs gtm_research training and evaluation on Modal. Each job is one Blackwell container that holds the vLLM rollout server and the trainer or eval client, so weight sync runs over NCCL on localhost. `gtm_grpo_onebox.py`, launched through `run.sh`, trains a recipe or scores a checkpoint with an eval-only recipe. `eval_sh_onebox.py`, launched through `run_eval_sh.sh`, runs `../eval.sh` against a merged model. Both follow [Running Halo on Modal](../../../../../human-docs/modal.md): Halo's prebuilt images from ECR Public pinned to `1.3.0`, `.entrypoint([])`, the Volume `halo-runs` (v2) at `/mnt/halo`, and `volume.commit()` before a function returns. The images' own Halo 1.3.0 has no `gtm_research`, so the container runs this checkout's code.
 
 ## Prerequisites
 
@@ -24,64 +12,32 @@ Training cannot use a tunnel: the trainer and each server dial each other for NC
    export MODAL_IMAGE_BUILDER_VERSION=2025.06
    ```
 
-2. Two Modal secrets, named by `HF_SECRET` and `SEARCH_SECRET` at the top of `gtm_research_modal.py`. Replace the placeholders with your own values; nothing in this folder holds a key.
+2. Two Modal secrets, named by `HF_SECRET` and `SEARCH_SECRET` at the top of `gtm_grpo_onebox.py`. Replace the placeholders with your own values; nothing in this folder holds a key.
 
    ```bash
-   modal secret create huggingface HF_TOKEN=<your HF token, read access to the three datasets>
+   modal secret create huggingface HF_TOKEN=<your HF token, read access to the three datasets, write access to the runs bucket>
    modal secret create gtm-search TAVILY_API_KEY=<your Tavily key> LINKUP_PAUSE_API_KEY=<your Linkup Pause key> LINKUP_REWIND_API_KEY=<your Linkup Rewind key>
    ```
 
-   The cookbook names its secret `huggingface-secret`; these jobs read `huggingface`. For an eval only the key of the provider you pick has to be valid; the training recipes search Linkup Pause and need `LINKUP_PAUSE_API_KEY`.
+   The cookbook names its secret `huggingface-secret`; these jobs read `huggingface`. The recipes and `eval.sh` search Linkup Pause and need only `LINKUP_PAUSE_API_KEY`.
 
 3. The three private HuggingFace datasets, built and uploaded by `publish_hf.sh` in gtm_bench:
    `subham8247/gtm-research-rl`, `subham8247/gtm-research-web-snapshot` and `subham8247/gtm-research-frozen-boards`.
 
-## Commands
-
-Run from this folder. Each job first checks on two CPU containers that its transport works (`net_probe` for i6pn, `tunnel_probe` for a tunnel), then downloads the model and the datasets to the Volume on CPU, then starts the GPUs.
-
-| Command | GPUs | Hard timeout | Estimate at $3.95 per H100-hour |
-|---|---|---|---|
-| `modal run gtm_research_modal.py::net_probe` | none, 2 CPU containers in `us-east` | 10 min | under $0.01 |
-| `modal run gtm_research_modal.py::tunnel_probe` | none, 2 CPU containers | 10 min | under $0.01 |
-| `modal run gtm_research_modal.py::eval_smoke --transport tunnel` | 1 H100 (server) + CPU client | 45 min | about $3 |
-| `modal run gtm_research_modal.py::eval_smoke` | 1 H100 (server) + CPU client, `us-east` | 45 min | about $5 |
-| `modal run gtm_research_modal.py::eval_full --seed 0 --transport tunnel` | 1 H100 (server) + CPU client | 2 h 15 min | about $6 (cap $8.89) |
-| `modal run gtm_research_modal.py::eval_full --seed 0` | 1 H100 (server) + CPU client, `us-east` | 2 h 15 min | about $10 (cap $15.55) |
-| `modal run gtm_research_modal.py::train_smoke` | 2 H100 (server + trainer), `us-east` | 60 min | about $9 (cap $13.83) |
-| `modal run gtm_research_modal.py::overfit32` | 4 H100 (2 servers + 2 trainers), `us-east` | 3 h 30 min | about $83, 12 GPU-hours (cap $97) |
-
-Rows in `us-east` include the 1.75x region multiplier.
-
-The task set comes from `../task_set.env` (`GTM_TASK_SET`, `GTM_EXT_TASK_SET`), which the dataset build, `eval.sh` and these jobs all read. `eval_smoke` runs 5 rows of the default config's test split, `eval_full` all of them, both in `replay-or-live` with the frozen job boards. `--search-provider linkup_pause` (or `linkup_rewind`) searches the Linkup Training platform instead of Tavily; the snapshot holds Tavily searches, so every Linkup search then goes live. `--config <GTM_EXT_TASK_SET>` evaluates the ext tasks instead; any other config name stops before a container starts. `eval_full` measures the wall time against the judges' 2-hour limit. `train_smoke` runs 5 steps of `gptoss-20b-gtm-research-lora-ep1.yaml` and saves at step 5. `overfit32` runs `gptoss-20b-gtm-research-lora-ep1-overfit32.yaml` as written, 60 steps.
-
 ## Stopping a run
 
-Ctrl-C in the terminal that started it stops the local entrypoint, which cancels the server. To stop a detached or orphaned run:
+Ctrl-C in the terminal that started it stops the local entrypoint, which cancels the container. To stop a detached or orphaned run:
 
 ```bash
-modal app list                       # find halo-gtm-research
-modal app stop halo-gtm-research     # stops every container of the app
+modal app list                          # find halo-gtm-grpo-onebox or halo-gtm-eval-sh-onebox
+modal app stop halo-gtm-grpo-onebox     # stops every container of the app
 ```
-
-## Reading results
-
-The eval jobs print the wall time and the generated tokens per second (from the server's `vllm:generation_tokens_total`). Scores, per-family means and trajectories are on the Volume:
-
-```bash
-modal volume ls halo-runs /eval/gtm-research
-modal volume get halo-runs /eval/gtm-research ./gtm-research-eval
-```
-
-`<model>__default__<provider>__seed<n>.json` holds the scores bucketed by family and `.trajectories.jsonl` the episodes. The training jobs print their output directory, `/checkpoints/<name>-<run id>`, which `modal volume get` downloads the same way.
 
 ## gtm_grpo_onebox.py on Blackwell
 
-`gtm_grpo_onebox.py` runs environmental GRPO for gpt-oss-20b in one Modal container. vLLM gets GPU 0 and the trainer gets the rest (two ranks for the overfit recipe, `gptoss-20b-gtm-research-lora-ep1-overfit32-onebox.yaml`, on 3 GPUs), and weights sync over NCCL on localhost. The image follows "Online and environmental GRPO" in `human-docs/modal.md` from Halo PR #447: the `blackwell-1.3.0` trainer image, plus the `vllm-0.32.0-1.3.0` image's packages copied into `/opt/vllm-env`. The vLLM patches, the NCCL pickle shim and both gpt-oss parser plugins go under `/opt`. A `vllm-python` wrapper restores the vLLM image's own environment (`PYTHONPATH`, `PYTHONSAFEPATH`, `VLLM_NCCL_SO_PATH` and the three `VLLM_*` flags). It also drops the trainer image's `dist-packages` folders from `LD_LIBRARY_PATH`, so vLLM's torch can't load the trainer's libraries.
+`gtm_grpo_onebox.py` runs environmental GRPO for gpt-oss-20b in one Modal container. vLLM gets GPU 0 and the trainer gets the rest (four ranks on 5 GPUs for the training kinds, one on 2 GPUs for the eval kinds), and weights sync over NCCL on localhost. The image follows "Online and environmental GRPO" in `human-docs/modal.md` from Halo PR #447: the `blackwell-1.3.0` trainer image, plus the `vllm-0.32.0-1.3.0` image's packages copied into `/opt/vllm-env`. The vLLM patches, the NCCL pickle shim and both gpt-oss parser plugins go under `/opt`. A `vllm-python` wrapper restores the vLLM image's own environment (`PYTHONPATH`, `PYTHONSAFEPATH`, `VLLM_NCCL_SO_PATH` and the three `VLLM_*` flags). It also drops the trainer image's `dist-packages` folders from `LD_LIBRARY_PATH`, so vLLM's torch can't load the trainer's libraries.
 
-The server flags are `hf_jobs/server.sh`'s training ones with `--max-model-len 65536`. The run itself is `hf_jobs/trainer.sh`'s.
-
-Launch with the `ner` pyenv interpreter, which has Modal 1.7.0 and your `modal token`. `halo-gtm/.venv` has no Modal. It uses the same two secrets as `gtm_research_modal.py`, and the `HF_TOKEN` in `huggingface` needs write access to the runs bucket. A recipe with a `source: whitecircle` reward term also needs `GTM_MODAL_WHITECIRCLE=1` in the launching shell, which attaches a third secret, `whitecircle` (`modal secret create whitecircle WHITECIRCLE_API_KEY=<your key>`), to the trainer only; the launcher refuses such a recipe without the switch.
+Launch with the `ner` pyenv interpreter, which has Modal 1.7.0 and your `modal token`. `halo-gtm/.venv` has no Modal. It uses the two secrets above, and the `HF_TOKEN` in `huggingface` needs write access to the runs bucket. A recipe with a `source: whitecircle` reward term also needs `GTM_MODAL_WHITECIRCLE=1` in the launching shell, which attaches a third secret, `whitecircle` (`modal secret create whitecircle WHITECIRCLE_API_KEY=<your key>`), to the trainer only; the launcher refuses such a recipe without the switch.
 
 ```bash
 cd examples/grpo/environmental/gtm-research/modal
@@ -92,25 +48,11 @@ $PY -m modal run gtm_grpo_onebox.py::check         # CPU only
 GTM_MODAL_TESTS=1 $PY -m modal run gtm_grpo_onebox.py::tests   # CPU only: the Linux-only tests; bash run.sh tests sets it
 $PY -m modal run gtm_grpo_onebox.py::init
 $PY -m modal run gtm_grpo_onebox.py::smoke
-GTM_MODAL_GPUS=B300:3 GTM_MODAL_TIMEOUT_MIN=250 $PY -m modal run gtm_grpo_onebox.py::overfit   # bash run.sh overfit sets both
-GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 $PY -m modal run gtm_grpo_onebox.py::overfit8  # bash run.sh overfit8 sets both
-GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 $PY -m modal run gtm_grpo_onebox.py::overfit8h # bash run.sh overfit8h sets both
-GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 $PY -m modal run gtm_grpo_onebox.py::overfit8e # bash run.sh overfit8e sets both
-GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=50 $PY -m modal run gtm_grpo_onebox.py::overfit1h  # bash run.sh overfit1h sets both
-GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=100 $PY -m modal run gtm_grpo_onebox.py::overfit8m # bash run.sh overfit8m sets both
 ```
 
-`overfit8` runs `gptoss-20b-gtm-research-lora-ep1-overfit8-onebox.yaml`: config `overfit8`, 1 server and 4 trainer ranks on 5 B300s, 30 steps of 64 episodes, every one of the 8 tasks with 8 samples in every step. TRL's `RepeatSampler` keeps only whole chunks of `episodes per step / num_generations` rows per pass over the dataset, so with 8 rows a step covers all 8 only at 64 episodes; the launcher refuses a GPU count that gives anything else, and `--print-plan` prints each option's episodes and tasks per step. The recipe sets `slice_by_task`, so each step logs `task/<task_id>/reward`, `/count` and `/solve_rate`, and the log sync writes them to `per_task_rewards.csv` beside `metrics.log`; `adapter_norm_steps: 1` logs `adapter/*` norms every step. `--print-plan overfit`, `--print-plan overfit8`, `--print-plan overfit8h`, `--print-plan overfit8e`, `--print-plan overfit1h` and `--print-plan overfit8m`, `--print-plan main`, `--print-plan ttfs_eval`, `--print-plan main_eval`, `--print-plan ttfs`, `--print-plan mixed` and `--print-plan mixed_eval` use the GPUs and timeout `run.sh` would set when the shell sets none.
+The training kinds roll out every task of a step's 8-task round: 1 server and 4 trainer ranks on 5 B300s give 64 episodes a step, 8 tasks x 8 samples. TRL's `RepeatSampler` keeps only whole chunks of `episodes per step / num_generations` rows per pass over the dataset, so the launcher refuses a GPU count that gives anything else, and `--print-plan` prints each option's episodes and tasks per step. A recipe that sets `slice_by_task` logs `task/<task_id>/reward`, `/count` and `/solve_rate` each step, and the log sync writes them to `per_task_rewards.csv` beside `metrics.log`. `--print-plan <kind>` uses the GPUs and timeout `run.sh` would set when the shell sets none.
 
-`overfit8h` is `overfit8` with `gptoss-20b-gtm-research-lora-ep1-overfit8-hiring-onebox.yaml`: config `overfit8_hiring` (the 8 hiring tasks of overfit32_v2) and `hiring_order_gate: near`, with the same layout, schedule and coverage check. It logs `family/<family>/hiring_order` and `/hiring_count_credit` beside the per-task rewards.
-
-`overfit8e` is `overfit8` with `gptoss-20b-gtm-research-lora-ep1-overfit8-evidence-onebox.yaml`: the same config `overfit8`, layout, schedule and coverage check, graded with `evidence_credit: on` and `hiring_order_gate: near`. It also logs `family/<family>/supported_items`, `/unsupported_extras` and `/evidence_credit`.
-
-`overfit1h` is `overfit8e`'s layout and grading on `gptoss-20b-gtm-research-lora-ep1-overfit1-hiring-onebox.yaml`: config `overfit1_hiring`, one hiring_rank task (HR3T-055) in 8 rows with the same `task_id`, so each step rolls it out as 8 groups of 8 and `task/HR3T-055/*` covers all 64 episodes. It sets `hiring_near_credit: 0.25`, runs 16 steps and has a 40 min wall cap in a 50 min Modal timeout.
-
-`overfit8m` is `overfit8e`'s layout on `gptoss-20b-gtm-research-lora-ep1-overfit8-main-onebox.yaml`: config `overfit8_main` (2 extracted hiring, 2 extracted team tech, funding, M&A, open stack, tech presence; halo-gtm `data/proposed_overfit8_main/README.md`), graded as `overfit1h` grades, with `job_board_function_filter: true` and `max_turns: 30`. The recipe keeps the 16 most recent tool results whole and ends research at a 42,000-token prompt so 30 turns fit the 65,536-token window. It runs 25 steps and has a 90 min wall cap in a 100 min Modal timeout.
-
-`main` is `overfit8e`'s layout on `gptoss-20b-gtm-research-lora-ep1-main-onebox.yaml`: config `main_arm` (halo-gtm `data/proposed_main_arm/README.md`), whose train split lays out 8 tasks a step (1 hiring, 3 team tech, 1 each of funding, M&A, open stack, tech presence) and is read in order (`shuffle_dataset: false`). It grades as `overfit8m` does, with `job_board_function_filter: per_task`, `neutral_backed_extras` for funding and M&A under `neutral_extra_backing: prompt_filters` and `max_turns: 20`, runs 150 steps with a checkpoint every step, and evaluates the 137-task test split at step 0 and every 50 steps (4 passes). Its wall cap is 600 min in a 610 min Modal timeout; past the cap, continue with `--resume-run`. `data/proposed_main_arm/build/check_step_mix.py` in halo-gtm checks that every step held one round of the schedule.
+`main` runs `gptoss-20b-gtm-research-lora-ep1-main-onebox.yaml` on that layout: config `main_arm` (halo-gtm `data/proposed_main_arm/README.md`), whose train split lays out 8 tasks a step (1 hiring, 3 team tech, 1 each of funding, M&A, open stack, tech presence) and is read in order (`shuffle_dataset: false`). It grades with `evidence_credit: on`, `hiring_order_gate: near` and `hiring_near_credit: 0.25`, with `job_board_function_filter: per_task`, `neutral_backed_extras` for funding and M&A under `neutral_extra_backing: prompt_filters` and `max_turns: 20`, runs 150 steps with a checkpoint every step, and evaluates the 137-task test split at step 0 and every 50 steps (4 passes). Its wall cap is 600 min in a 610 min Modal timeout; past the cap, continue with `--resume-run`. `data/proposed_main_arm/build/check_step_mix.py` in halo-gtm checks that every step held one round of the schedule.
 
 `ttfs_eval` scores a model and trains nothing. It runs `gptoss-20b-gtm-research-lora-ep1-ttfs-eval-onebox.yaml` on 2 B300s, 1 server and 1 trainer rank: the 66 test tasks of config `tt_fs_v3` (36 team_tech, 30 funding_screen) with 3 samples each, graded as `main` grades plus `gold_gated_share` on team_tech, team_tech_norm and funding_screen, `team_unbacked_gold_credit: 0.5` and `amount_near_company` on funding_screen. The 198 episodes run in one round of up to 210 at step 0 (`eval_on_start`); the base evals of 2026-12-09 ran two rounds of 105, which `--extra="--eval_rollout_batch_size=105 --max_concurrent_rollouts=105"` repeats. `max_steps: 0` with `num_train_epochs: 0` leaves the Trainer no epoch to run, so it ends after that eval with no rollout, gradient step or save. Without `--resume-run` it scores the base model; `--resume-run <run> --warm-start` scores that GRPO run's adapters, and the launcher refuses `--resume-run` without `--warm-start` for this kind. Each episode lands in `completions/completions_00000_eval/rank00.parquet` under the run's bucket folder, with `prompt`, `completion`, `environment_reward`, `reward_components` and `reward_details` but no `task_id`; join on `prompt` against the config's test split for the task and family. The eval line in `train.log` also carries `eval_family/<family>/*` and, since the recipe sets `slice_by_task`, `eval_task/<task_id>/*`. Three settings shorten the run, all for this kind alone. The recipe sets `eval_skip_scoring_forward`, so the trainer scores the round from its rewards and runs no log-prob recompute or loss forward over its turn rows; `eval_loss` then reads 0 and `eval_sampling/*` and `eval_logps/*` drop out of the eval line, while the rewards, slices and completions parquet are as before. `run.sh ttfs_eval` asks Modal for 64 CPU cores (`GTM_MODAL_CPUS`, 16 for every other kind), as the start of the 96 environment actors is CPU-bound. The container's download of `frozen_boards_repo` replaces it in `config.yaml` as `frozen_boards_dir`, the snapshot directory of the commit it fetched, so no actor asks the Hub for the repo on its first job-board call; the boards load through the same reader from the same files.
 
@@ -180,7 +122,7 @@ Every entrypoint first downloads the recipe's model, datasets and frozen boards 
 
 GPU options and Modal's timeout are fixed when the app is defined, so they come from the shell: `GTM_MODAL_GPUS` (default `B300:2`; a list is tried in order. Training does not run on a B200: the image's FlashAttention-4 backward has no kernel for it) and `GTM_MODAL_TIMEOUT_MIN` (default 240, at least the cap plus 10), and so does `GTM_MODAL_CPUS` (default 16; `run.sh ttfs_eval`, `run.sh main_eval` and `run.sh mixed_eval` set 64). `run.sh overfit` defaults them to `B200:3,B300:3` and 250 for the overfit's 240 min cap, unless the shell sets them. The launch refuses a GPU option that leaves no trainer GPU. `modal run` builds images before a local entrypoint runs, so the offline dry run is `--print-plan` and not a flag on the entrypoints.
 
-Logs go to `hf://buckets/subham8247/gtm-research-runs/runs/<run name>/` every 180 s and at exit, in the HF runs' layout: `train.log`, `metrics.log` (`trainer.sh`'s grep), `trainer_gpu.csv`, `server_gpu.csv`, `config.yaml` and `init_check.log`. The two GPU CSVs are one `nvidia-smi -l 1` over every GPU, split by index, so the server's rows are GPU 0 and not a separate machine. The run also writes `server.log`, `gpu.csv`, `preflight.txt` (GPUs, NVLink topology, `/dev/shm` and disk, memory) and `status.json` (exit code, reason, wall minutes). Every file is also copied to the Volume at `/runs/<run name>/`. Each sync also uploads the per-step completion parquets the trainer wrote since the last one to `completions/completions_<step>/rank<r>.parquet` under the same bucket folder. Checkpoints go only to the Volume, at `/runs/<run name>/checkpoints`.
+Logs go to `hf://buckets/subham8247/gtm-research-runs/runs/<run name>/` every 180 s and at exit: `train.log`, `metrics.log` (the metric lines of `train.log`), `trainer_gpu.csv`, `server_gpu.csv`, `config.yaml` and `init_check.log`. The two GPU CSVs are one `nvidia-smi -l 1` over every GPU, split by index, so the server's rows are GPU 0 and not a separate machine. The run also writes `server.log`, `gpu.csv`, `preflight.txt` (GPUs, NVLink topology, `/dev/shm` and disk, memory) and `status.json` (exit code, reason, wall minutes). Every file is also copied to the Volume at `/runs/<run name>/`. Each sync also uploads the per-step completion parquets the trainer wrote since the last one to `completions/completions_<step>/rank<r>.parquet` under the same bucket folder. Checkpoints go only to the Volume, at `/runs/<run name>/checkpoints`.
 
 Untested, since nothing here has run on Modal yet:
 
@@ -200,10 +142,10 @@ Untested, since nothing here has run on Modal yet:
 - With `--warm-start` only the adapters load (`--init_adapter_from=<checkpoint>`), before the first weight push, so the first rollouts sample the loaded policy. The step count, optimizer, LR schedule (warmup included) and data position start fresh, so the kind's recipe may have another dataset, `max_steps` or schedule. The LoRA targets, rank and scaling must match the source run's, or the trainer stops before training.
 
 ```bash
-# continue the overfit8m run after a stop, from its newest finished checkpoint
-bash run.sh overfit8m --resume-run gtm-modal-overfit8m-1208-1009-9592
-# start a new run with another recipe from that run's step-20 adapters
-bash run.sh overfit8m --resume-run gtm-modal-overfit8m-1208-1009-9592 --resume-checkpoint checkpoint-20 --warm-start
+# continue a mixed run after a stop, from its newest finished checkpoint
+bash run.sh mixed --resume-run <mixed run>
+# start a new run with another recipe from a ttfs run's step-150 adapters
+bash run.sh mixed --resume-run <ttfs run> --resume-checkpoint checkpoint-150 --warm-start
 ```
 
-The wall-clock cap stops the trainer with SIGTERM and no final save, so a run loses the steps since its last `save_steps` multiple. A save of the overfit8m adapters, optimizer shards and scheduler took about 3 s against 200 to 300 s steps, so `--extra=--save_steps=1` costs about 1% and loses at most one step; `save_total_limit` keeps the newest few.
+The wall-clock cap stops the trainer with SIGTERM and no final save, so a run loses the steps since its last `save_steps` multiple. A save of the adapters, optimizer shards and scheduler took about 3 s against 200 to 300 s steps, so `--extra=--save_steps=1` costs about 1% and loses at most one step; `save_total_limit` keeps the newest few.

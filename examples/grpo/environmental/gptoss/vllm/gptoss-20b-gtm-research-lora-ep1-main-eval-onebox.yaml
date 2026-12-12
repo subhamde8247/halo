@@ -47,7 +47,7 @@ environment_kwargs:
   # Tools search Linkup Pause, a frozen web index (LINKUP_PAUSE_API_KEY), so the same query gets the same hits in every
   # rollout. snapshot_dir is a cache on local disk that every rollout actor of the run reads and records into:
   # a call made once replays after that, and each entry lands through a temporary file and a rename, so racing actors
-  # never leave half a file. hf_jobs/trainer.sh points it at a directory of its own per run.
+  # never leave half a file. The Modal launcher points it at a directory of its own per run.
   tool_mode: replay-or-live
   search_provider: linkup_pause
   snapshot_dir: /tmp/halo/gtm-research-snapshot-cache/env-grpo-oss-20b-gtm-research-lora-ep1-main-eval-onebox

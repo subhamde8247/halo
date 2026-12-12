@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Launches one gtm_grpo_onebox.py entrypoint on Modal after scanning the files it uploads for secrets, the way
-# hf_jobs/common.sh scans its stage: gtm_bench's publish scan over a copy of the staged checkout.
-#   bash run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [entrypoint flags...]
+# Launches one gtm_grpo_onebox.py entrypoint on Modal after scanning the files it uploads for secrets: gtm_bench's
+# publish scan over a copy of the staged checkout.
+#   bash run.sh <check|tests|init|smoke|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [entrypoint flags...]
 # GTM_BENCH is the gtm_bench checkout (default ../../../../../../halo-gtm); its .venv-modal holds the Modal client.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 GTM_BENCH="${GTM_BENCH:-$(cd "$here/../../../../../../halo-gtm" && pwd)}"
 PY="$GTM_BENCH/.venv-modal/bin/python"
-kind="${1:?usage: run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [flags]}"
+kind="${1:?usage: run.sh <check|tests|init|smoke|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [flags]}"
 shift
 stage="$(mktemp -d "${TMPDIR:-/tmp}/gtm-modal-stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -37,33 +37,13 @@ PY
  cd "$GTM_BENCH" && .venv/bin/python -W ignore -m gtm_bench.publish scan "$stage") \
   || { echo "the secret scan flagged the staged checkout; nothing was uploaded" >&2; exit 1; }
 export MODAL_IMAGE_BUILDER_VERSION="${MODAL_IMAGE_BUILDER_VERSION:-2025.06}"
-# GPUs and Modal's timeout are fixed when gtm_grpo_onebox.py is imported, so the overfit layout (1 server + 2 trainer
-# ranks) and its 240 min cap plus STOP_GRACE_MIN are set here; a value already in the shell wins.
-if [ "$kind" = overfit ]; then
-  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:3}"
-  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-250}"
-fi
-# overfit8, overfit8h and overfit8e: 1 server + 4 trainer ranks (all 8 tasks x 8 samples a step), their 105 min cap
-# plus STOP_GRACE_MIN; the launcher's KIND_GPUS names the same GPUs for --print-plan.
-if [ "$kind" = overfit8 ] || [ "$kind" = overfit8h ] || [ "$kind" = overfit8e ]; then
-  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
-  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-115}"
-fi
-# overfit1h: overfit8e's layout (one task in 8 rows x 8 samples a step), its 40 min cap plus STOP_GRACE_MIN.
-if [ "$kind" = overfit1h ]; then
-  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
-  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-50}"
-fi
-# overfit8m: overfit8e's layout on overfit8_main with 30 turns, its 90 min cap plus STOP_GRACE_MIN.
-if [ "$kind" = overfit8m ]; then
-  export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
-  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-100}"
-fi
+# GPUs and Modal's timeout are fixed when gtm_grpo_onebox.py is imported, so each kind's layout and cap are set here;
+# a value already in the shell wins.
 # tests: defines the CPU tests function and its image, which other kinds leave out.
 if [ "$kind" = tests ]; then
   export GTM_MODAL_TESTS=1
 fi
-# main: overfit8e's layout on main_arm, 150 steps, its 600 min cap plus STOP_GRACE_MIN.
+# main: 1 server + 4 trainer ranks on main_arm, 150 steps, its 600 min cap plus STOP_GRACE_MIN.
 if [ "$kind" = main ]; then
   export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
   export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-610}"

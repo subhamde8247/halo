@@ -2,7 +2,7 @@
 
 `gtm_research` (`halo/environments/tasks/gtm_research/`) trains an agent to answer company-research questions: which teams at a company use a technology, which of five companies hires most, which startups raised a round. It is a port of the gtm_bench harness. The model gets three tools, `web_search`, `fetch_page` and `search_job_board`, with gtm_bench's schemas and result shapes, and finishes with one JSON object. The reward is the gtm_bench grader's score of that object: `[0, 1]` under most rules, `[-1, 1]` under the two signed rules (see [Grading](#grading)).
 
-Shipped recipes: `examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1.yaml` and its 32-task overfit check `gptoss-20b-gtm-research-lora-ep1-overfit32.yaml`.
+Recipes live in `examples/grpo/environmental/gptoss/vllm/`. The shipped adapter trains in two stages: `gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml` for 150 steps from the base model, then `gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml` for 45 steps from stage 1's adapters. `gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml` is the eval recipe. `gptoss-20b-gtm-research-lora-ep1.yaml` is the base recipe the others started from.
 
 ## Dataset
 
@@ -182,17 +182,17 @@ The harmony template states one level in its system message (`Reasoning: <level>
 
 Both shipped recipes search Linkup Pause live and cache what they read. Their tool settings, all under `environment_kwargs`:
 
-- `tool_mode: replay-or-live` with `snapshot_dir` a local directory: the first call with given arguments goes to the web and is recorded, and every later one replays. The recipes name `/tmp/halo/gtm-research-snapshot-cache/<recipe>`; `hf_jobs/trainer.sh` points it at `/tmp/halo/gtm-research-snapshot-cache/<run name>`, so every run starts empty. The environment creates the directory when it checks its backend. Give a run started some other way a fresh directory too, because pages fetched live (not from Pause) change over time.
+- `tool_mode: replay-or-live` with `snapshot_dir` a local directory: the first call with given arguments goes to the web and is recorded, and every later one replays. The recipes name `/tmp/halo/gtm-research-snapshot-cache/<recipe>`; the Modal launcher (`gtm_grpo_onebox.py`) points it at `/tmp/halo/gtm-research-snapshot-cache/<run name>`, so every run starts empty. The environment creates the directory when it checks its backend. Give a run started some other way a fresh directory too, because pages fetched live (not from Pause) change over time.
 - `search_provider: linkup_pause`. Pause searches a frozen index, so a `web_search` with the same query, `max_results` and profile returns the same hits in every rollout and step, and replaying the first answer changes nothing. That is what makes the cache valid across rollouts and steps. Under Tavily a cached search would hide the web's drift; under Pause there is none to hide.
 - `search_requests_per_minute: 2400`: 40 requests a second, searches and Pause page reads together, shared by every rollout actor on the host. Pause allows 100 a second per key, so an eval or a harness run on the same key (50 a second each by default) can run beside a training run without hitting 429s. The recipes run 32 rollouts at once with at most 3 tool calls a turn, so the pacer only waits when many actors call at the same moment.
 - `provider_fetch: true` (the default): `fetch_page` of a URL a Pause search returned earlier in the episode reads Pause's copy of the page by its `doc_id`; any other URL, or one Pause holds no copy of, is fetched live.
 - `render_fallback: false`: no Jina Reader. A blocked or empty plain fetch gets Pause's copy when it has one.
 - `tool_view: v2` (the default, stated in the recipes).
-- `frozen_boards_repo: subham8247/gtm-research-frozen-boards`: job-board reads come from the boards frozen on 2026-12-05. `trainer.sh` downloads the repo into the job's HuggingFace cache before the ranks start, so each actor's download is a cache hit.
+- `frozen_boards_repo: subham8247/gtm-research-frozen-boards`: job-board reads come from the boards frozen on 2026-12-05. The Modal launcher downloads the repo into the HuggingFace cache before the trainer starts, so each actor's download is a cache hit.
 
 The cache is safe to share between actors. Each recorded call is one JSON file under `<tool>/<sha256[:2]>/<sha256>.json`, written to a temporary file with a unique name (process id and a random suffix) and moved into place with `os.replace`, which is atomic on one file system. Two actors that miss on the same call both search and both write; the last rename wins, a reader sees either no file or a whole one, and with Pause the two results are the same anyway. A transient failure (429, 5xx, timeout) is never recorded. Actors on different hosts would each keep their own cache, which is still correct but saves less.
 
-The trainer process needs `LINKUP_PAUSE_API_KEY`: the backend check refuses to start without it. `hf_jobs/` passes it as a secret to the trainer job only, and stops the launch before submitting anything when it is not set. Each search and each Pause page read costs one Linkup credit, and a cache hit costs none. A commented block in each recipe switches back to Tavily (`TAVILY_API_KEY`, 30 searches a minute, Jina on).
+The trainer process needs `LINKUP_PAUSE_API_KEY`: the backend check refuses to start without it. The Modal launcher gives it to the trainer only, never to the rollout server, and stops the run before the trainer starts when its secret lacks the key. Each search and each Pause page read costs one Linkup credit, and a cache hit costs none. A commented block in each recipe switches back to Tavily (`TAVILY_API_KEY`, 30 searches a minute, Jina on).
 
 ## Evaluation
 
@@ -220,9 +220,7 @@ The script runs in `replay-or-live` on Linkup Pause by default: a call the snaps
 
 Results and trajectories go to `$HALO_DATA_ROOT/eval/gtm-research/`, bucketed by family. Mean reward can be negative on the signed rules.
 
-On Modal, `examples/grpo/environmental/gtm-research/modal/` runs this eval and the two training recipes, with the rollout server and the client or trainer in separate containers on Modal's private network ([its README](../../../../../examples/grpo/environmental/gtm-research/modal/README.md)).
-
-On HuggingFace Jobs, `examples/grpo/environmental/gtm-research/hf_jobs/` runs the same jobs as two jobs in one network group, and `eval_ablate.sh` runs the ablations of the harness gap one variant at a time, the way [Running Halo on Hugging Face Jobs](../../../../../human-docs/huggingface-jobs.md#online-grpo-in-a-network-group) runs online GRPO; its `probe.sh` checks first, on CPU, that the group carries Halo's IPv4 weight sync ([its README](../../../../../examples/grpo/environmental/gtm-research/hf_jobs/README.md)).
+On Modal, `examples/grpo/environmental/gtm-research/modal/` runs this eval (`eval_sh_onebox.py`) and the training recipes (`gtm_grpo_onebox.py`), each in one container that holds the rollout server and the client or trainer ([its README](../../../../../examples/grpo/environmental/gtm-research/modal/README.md)).
 
 ## Differences from gtm_bench
 
@@ -230,7 +228,7 @@ On HuggingFace Jobs, `examples/grpo/environmental/gtm-research/hf_jobs/` runs th
 - Halo runs at most `max_tool_calls_per_turn` calls a turn and drops the rest.
 - The wrap-up and final-turn notices ride in the last tool result; gtm_bench sends them as user messages. The answer retry message and the nudges are user messages on both sides.
 - A malformed call costs a research turn; gtm_bench's provider refused it before it cost one, up to two times an episode ([Leaked tool calls](#leaked-tool-calls)).
-- The recipe's budget and views are smaller than gtm_bench's: 8 turns (7 research) against 11, 3000-character pages against 6000, 240-character search snippets against 400, 8 jobs with 150-character snippets against 25 with 200, and `reasoning_effort: low` on every turn. The ablation launcher's `harness_parity` variant sets gtm_bench's turn budget and result sizes. Still different there: the wrap-up notice (2 research turns left in the recipe, 3 in gtm_bench at 10 research turns), the token caps (4096 a turn and 12000 an episode, against gtm_bench's 1500 a research turn and 4000 an answer turn), and research turns' level (`medium`, where gtm_bench left it to the provider).
+- The recipe's budget and views are smaller than gtm_bench's: 8 turns (7 research) against 11, 3000-character pages against 6000, 240-character search snippets against 400, 8 jobs with 150-character snippets against 25 with 200, and `reasoning_effort: low` on every turn. Other differences at equal budgets: the wrap-up notice (2 research turns left in the recipe, 3 in gtm_bench at 10 research turns), the token caps (4096 a turn and 12000 an episode, against gtm_bench's 1500 a research turn and 4000 an answer turn), and research turns' level (`medium`, where gtm_bench left it to the provider).
 - The token budget counts the engine's prompt tokens where the engine returned them, tool schema and template included; gtm_bench estimates every request as characters / 3.5 of its messages, without the tool schema.
 - A tool name with leaked channel text (`web_searchcommentary`) runs as the tool it names, as in gtm_bench, and counts in `episode/tool_name_repairs`.
 - Page text comes from an lxml extractor instead of trafilatura, and PDFs go through the render path, since the image has no PDF reader. Live text can differ from a gtm_bench recording of the same page; replayed text does not.

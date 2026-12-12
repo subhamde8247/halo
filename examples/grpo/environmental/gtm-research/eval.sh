@@ -26,7 +26,7 @@
 #   --keep_tool_results <n>  --elided_result_chars <n>  --elided_job_urls <n>  --context_budget_tokens <n>
 #   --budget_wrap_up_frac <x>
 #                           (context shaping; docs page, Context budget)
-# Sweep settings (examples/grpo/environmental/gtm-research/hf_jobs/eval_sweep.sh), each left to the recipe when not given:
+# Sweep settings, each left to the recipe when not given:
 #   --wrap_up_turns <n>  --max_tool_calls_per_turn <n>  --reasoning_effort low|medium|high
 #   --system_prompt_file <path, absolute or from the repo root>   replaces the environment's system prompt
 #   --temperature <x>  --top_p <x>  --max_tokens <n>              eval_env.py's sampling flags

@@ -6,14 +6,8 @@ trainer on the rest, weight sync over NCCL on localhost.
     modal run gtm_grpo_onebox.py::tests                           # CPU: pytest on the tests macOS cannot run
     modal run gtm_grpo_onebox.py::init                            # GPUs: weight-sync preflight only
     modal run gtm_grpo_onebox.py::smoke                           # GPUs: 5 steps, save at 5, no eval
-    GTM_MODAL_GPUS=B300:3 GTM_MODAL_TIMEOUT_MIN=250 modal run gtm_grpo_onebox.py::overfit   # overfit32_v2, 1 server
-    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8  # all 8 tasks every step
-    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8h # 8 hiring tasks, near gate
-    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=115 modal run gtm_grpo_onebox.py::overfit8e # overfit8, evidence credit
-    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=50 modal run gtm_grpo_onebox.py::overfit1h  # 1 hiring task x 8 rows
-    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=100 modal run gtm_grpo_onebox.py::overfit8m # overfit8_main, 30 turns
-    modal run gtm_grpo_onebox.py::overfit8m --resume-run <run>               # continue <run> at its newest checkpoint
-    modal run gtm_grpo_onebox.py::overfit8m --resume-run <run> --warm-start  # a new run from <run>'s adapters only
+    modal run gtm_grpo_onebox.py::mixed --resume-run <run>               # continue <run> at its newest checkpoint
+    modal run gtm_grpo_onebox.py::mixed --resume-run <run> --warm-start  # a new run from <run>'s adapters only
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=610 modal run gtm_grpo_onebox.py::main     # main arm, 150 steps, 20 turns
     GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=100 modal run gtm_grpo_onebox.py::ttfs_eval  # tt_fs_v3 eval x 3, no step
     GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=130 modal run gtm_grpo_onebox.py::main_eval  # main_arm eval x 3, no step
@@ -27,8 +21,7 @@ trainer on the rest, weight sync over NCCL on localhost.
 
 The image is the PR #447 recipe of human-docs/modal.md ("Online and environmental GRPO"): Halo's Blackwell trainer
 image plus the vLLM image's packages in /opt/vllm-env and its patches, shim and gpt-oss parsers under /opt, started
-through `vllm-serve` with the vLLM image's own environment. The rollout server flags are hf_jobs/server.sh's and the
-trainer's run is hf_jobs/trainer.sh's, so logs land in the runs bucket in the layout HF runs use. README.md has the
+through `vllm-serve` with the vLLM image's own environment. Logs land in the runs bucket. README.md has the
 prerequisites and what is untested.
 """
 
@@ -72,7 +65,7 @@ VLLM_PROCESS_ENV = {
 HF_SYNC_ENV = "/opt/hf-sync"
 HF_HUB_PIN = "huggingface_hub==2.6.0"
 
-# Modal secret names, as gtm_research_modal.py and README.md name them.
+# Modal secret names, as README.md names them.
 HF_SECRET = "huggingface"  # HF_TOKEN, with write access to RUNS_BUCKET
 SEARCH_SECRET = "gtm-search"  # LINKUP_PAUSE_API_KEY (the recipes' provider), TAVILY_API_KEY, LINKUP_REWIND_API_KEY
 SEARCH_KEYS = {
@@ -107,11 +100,11 @@ STOP_GRACE_MIN = 10
 CHECKOUT_MOUNT = "/opt/halo-gtm-src"
 # Inside a container this file is not in the checkout, which is mounted at CHECKOUT_MOUNT instead.
 CHECKOUT = Path(__file__).resolve().parents[5] if modal.is_local() else Path(CHECKOUT_MOUNT)
-# A writable copy, as hf_jobs/job_setup.sh makes; the trainer puts it first on PYTHONPATH, the server never does.
+# A writable copy of the checkout; the trainer puts it first on PYTHONPATH, the server never does.
 CHECKOUT_COPY = "/tmp/halo-gtm"
 TASK_SET_PATH = "examples/grpo/environmental/gtm-research/task_set.env"
 STAGED_TOP = {"halo", "scripts", "examples", "jinja-templates", "pyproject.toml"}
-# hf_jobs/common.sh's stage filter: no .env-style, secrets, key or credentials file, no caches or checkpoints.
+# The stage filter: no .env-style, secrets, key or credentials file, no caches or checkpoints.
 UNSTAGED_NAME = re.compile(
     r"^(\.env(\..*)?|[^/]*\.env|\.secrets[^/]*|[^/]*\.pem|id_[a-z0-9]+|credentials[^/]*\.json)$"
 )
@@ -141,20 +134,6 @@ DATA_ROOT = "/mnt/halo"
 LOCAL_ROOT = "/tmp/halo"
 CHAT_TEMPLATE = f"{CHECKOUT_COPY}/jinja-templates/gpt-oss/gpt-oss-harmony.jinja"
 RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1.yaml"
-OVERFIT_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit32-onebox.yaml"
-OVERFIT8_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-onebox.yaml"
-OVERFIT8_HIRING_RECIPE = (
-    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-hiring-onebox.yaml"
-)
-OVERFIT8_EVIDENCE_RECIPE = (
-    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-evidence-onebox.yaml"
-)
-OVERFIT1_HIRING_RECIPE = (
-    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit1-hiring-onebox.yaml"
-)
-OVERFIT8_MAIN_RECIPE = (
-    "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-overfit8-main-onebox.yaml"
-)
 MAIN_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-main-onebox.yaml"
 TTFS_EVAL_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-ttfs-eval-onebox.yaml"
 MAIN_EVAL_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-main-eval-onebox.yaml"
@@ -170,12 +149,6 @@ DISCOVERY_EVAL_RECIPE = (
 # added open_stack and mna_screen ones.
 DISCOVERY_EVAL_TASKS = 223
 KIND_RECIPES = {
-    "overfit": OVERFIT_RECIPE,
-    "overfit8": OVERFIT8_RECIPE,
-    "overfit8h": OVERFIT8_HIRING_RECIPE,
-    "overfit8e": OVERFIT8_EVIDENCE_RECIPE,
-    "overfit1h": OVERFIT1_HIRING_RECIPE,
-    "overfit8m": OVERFIT8_MAIN_RECIPE,
     "main": MAIN_RECIPE,
     "ttfs_eval": TTFS_EVAL_RECIPE,
     "main_eval": MAIN_EVAL_RECIPE,
@@ -197,18 +170,14 @@ SCORED_BY_KIND = {
 }  # fmt: skip
 # Kinds whose every step must roll out every task of the dataset, by task count. TRL's RepeatSampler keeps only whole
 # chunks of per_device_train_batch_size x gradient_accumulation_steps x ranks / num_generations rows per pass, so the
-# chunk has to be the whole dataset. overfit1h's dataset is one task in 8 rows, so it counts as 8. main's, ttfs's and
-# mixed's chunk is one 8-task round of their step-by-step schedules.
-FULL_COVERAGE_TASKS = {
-    "overfit8": 8, "overfit8h": 8, "overfit8e": 8, "overfit1h": 8, "overfit8m": 8, "main": 8, "ttfs": 8, "mixed": 8,
-    "discovery": 8, "discovery2": 8,
-}  # fmt: skip
+# chunk has to be the whole dataset. Each kind's chunk is one 8-task round of its step-by-step schedule.
+FULL_COVERAGE_TASKS = {"main": 8, "ttfs": 8, "mixed": 8, "discovery": 8, "discovery2": 8}
 HTTP_PORT = 8000
 GROUP_PORT = 51216
 # The recipes pin eager attention for Hopper; Blackwell images carry FA4, which keeps gpt-oss's sinks.
 BLACKWELL_ATTN = "--attn_implementation=flash_attention_4"
 DEFAULT_MAX_MODEL_LEN = 65536
-# hf_jobs/train_smoke.sh's GTM_SMOKE_ROW_CAP: a row the trainer cannot hold is counted, not an out-of-memory stop.
+# The smoke's row cap: a row the trainer cannot hold is counted, not an out-of-memory stop.
 SMOKE_ROW_CAP = 65536
 SERVER_WAIT_MIN = 40
 LOG_SYNC_S = 180
@@ -366,7 +335,7 @@ with image.imports():
 
 
 def server_command(model: str, port: int, max_model_len: int) -> list[str]:
-    """hf_jobs/server.sh's training server: the gpt-oss parsers, NCCL weight transfer and R3 capture."""
+    """The training server: the gpt-oss parsers, NCCL weight transfer and R3 capture."""
     return [
         "vllm-serve", model,
         "--host", "127.0.0.1", "--port", str(port),
@@ -388,7 +357,7 @@ def server_command(model: str, port: int, max_model_len: int) -> list[str]:
 
 
 def init_command(url: str, group_port: int, expect: str) -> list[str]:
-    """hf_jobs/trainer.sh's GTM_INIT_ONLY check: form the group, push one tensor unchanged, gate on the transport."""
+    """The init-only check: form the group, push one tensor unchanged, gate on the transport."""
     cmd = [
         "python3",
         "scripts/profiling/weight_sync_transport.py",
@@ -409,7 +378,7 @@ def trainer_command(nproc: int, config: str, output_dir: str, overrides: list[st
 
 
 def server_urls(servers: int) -> list[tuple[str, int]]:
-    """(URL, weight-sync group port) of each server, as hf_jobs/job_tools.py make-config numbers them."""
+    """(URL, weight-sync group port) of each server, numbered from HTTP_PORT and GROUP_PORT."""
     return [(f"http://127.0.0.1:{HTTP_PORT + i}", GROUP_PORT + i) for i in range(servers)]
 
 
@@ -465,7 +434,7 @@ def slice_rows(lines: list[str], slice_name: str) -> list[dict[str, str]]:
 
 class RunLogs:
     """The run's log folder on local disk, copied whole to the Volume and the runs bucket every LOG_SYNC_S seconds
-    and at exit, in hf_jobs/trainer.sh's layout: train.log, metrics.log, trainer_gpu.csv, server_gpu.csv, config.yaml,
+    and at exit: train.log, metrics.log, trainer_gpu.csv, server_gpu.csv, config.yaml,
     init_check.log, plus server.log (server<i>.log past the first), gpu.csv (every GPU), preflight.txt, status.json
     and, once a step logs task/<task_id>/* keys (slice_by_task), per_task_rewards.csv. Each sync also uploads the
     per-step completion parquets the trainer wrote under the Volume's checkpoints/completions that are new or changed
@@ -501,7 +470,7 @@ class RunLogs:
             self.sync()
 
     def _derive(self) -> None:
-        """metrics.log (trainer.sh's grep) from train.log, and gpu.csv split by role into server_ and trainer_gpu.csv."""
+        """metrics.log (METRIC_LINE's lines) from train.log, and gpu.csv split by role into server_ and trainer_gpu.csv."""
         train_log = self.path("train.log")
         if train_log.exists():
             lines = train_log.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
@@ -657,7 +626,7 @@ print(f"ncclUniqueId pickle shim: OK ({shim.__file__})")
 
 
 def check_shim() -> str:
-    """hf_jobs/server.sh's shim identity check, in the vLLM environment: '' when it holds, else the failure."""
+    """The pickle shim identity check, in the vLLM environment: '' when it holds, else the failure."""
     result = subprocess.run(["vllm-python", "-c", SHIM_CHECK], cwd="/", capture_output=True, text=True)
     logger.info(result.stdout.strip())
     return "" if result.returncode == 0 else f"pickle shim check failed: {result.stderr.strip()[-1000:]}"
@@ -759,7 +728,7 @@ def apply_env_set(config: dict, env_set: dict[str, str]) -> list[str]:
 def build_config(
     recipe: str, name: str, servers: int, init_only: bool, logs: RunLogs, env_set: dict[str, str] | None = None
 ) -> tuple[dict, str]:
-    """hf_jobs/trainer.sh's config: the recipe with its servers on localhost, a snapshot cache of the run's own and
+    """The run's config: the recipe with its servers on localhost, a snapshot cache of the run's own and
     ``env_set``'s environment_kwargs. Returns the config and the search key its tools need ('' for replay or
     init-only)."""
     config = yaml.safe_load((Path(CHECKOUT_COPY) / recipe).read_text(encoding="utf-8"))
@@ -958,8 +927,8 @@ def prefetch(recipe_text: str) -> None:
 # On the launching machine
 
 KINDS = (
-    "check", "tests", "init", "smoke", "overfit", "overfit8", "overfit8h", "overfit8e", "overfit1h", "overfit8m", "main",
-    "ttfs_eval", "main_eval", "ttfs", "mixed", "mixed_eval", "discovery", "discovery2", "discovery_eval",
+    "check", "tests", "init", "smoke", "main", "ttfs_eval", "main_eval", "ttfs", "mixed", "mixed_eval", "discovery",
+    "discovery2", "discovery_eval",
 )  # fmt: skip
 
 
@@ -1348,106 +1317,12 @@ def smoke(
 
 
 @app.local_entrypoint()
-def overfit(
-    wall_cap_min: int = 240, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
-) -> None:  # fmt: skip
-    """The one-server overfit32 recipe (config overfit32_v2), FA4: 1 server and 2 trainer ranks, so 3 GPUs a
-    container (run.sh overfit sets GTM_MODAL_GPUS=B300:3 and GTM_MODAL_TIMEOUT_MIN=250 unless the shell does)."""
-    launch(
-        build_plan(
-            "overfit", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
-        ),
-        skip_prefetch,
-    )
-
-
-@app.local_entrypoint()
-def overfit8(
-    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
-) -> None:  # fmt: skip
-    """The overfit8 recipe (config overfit8), FA4: 1 server and 4 trainer ranks, all 8 tasks x 8 samples every step,
-    30 steps (run.sh overfit8 sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115 unless the shell does)."""
-    launch(
-        build_plan(
-            "overfit8", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
-        ),
-        skip_prefetch,
-    )
-
-
-@app.local_entrypoint()
-def overfit8h(
-    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
-) -> None:  # fmt: skip
-    """overfit8's layout and schedule on the hiring recipe (config overfit8_hiring, hiring_order_gate near): the 8
-    hiring tasks x 8 samples every step (run.sh overfit8h sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115
-    unless the shell does)."""
-    launch(
-        build_plan(
-            "overfit8h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
-        ),
-        skip_prefetch,
-    )
-
-
-@app.local_entrypoint()
-def overfit8e(
-    wall_cap_min: int = 105, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
-) -> None:  # fmt: skip
-    """overfit8's tasks, layout and schedule graded with evidence_credit on and hiring_order_gate near (run.sh
-    overfit8e sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=115 unless the shell does)."""
-    launch(
-        build_plan(
-            "overfit8e", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
-        ),
-        skip_prefetch,
-    )
-
-
-@app.local_entrypoint()
-def overfit1h(
-    wall_cap_min: int = 40, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
-) -> None:  # fmt: skip
-    """overfit8e's layout and grading on one hiring task (config overfit1_hiring: HR3T-055 in 8 rows) with
-    hiring_near_credit 0.25: 8 groups of 8 samples every step, 16 steps (run.sh overfit1h sets GTM_MODAL_GPUS=B300:5
-    and GTM_MODAL_TIMEOUT_MIN=50 unless the shell does)."""
-    launch(
-        build_plan(
-            "overfit1h", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
-        ),
-        skip_prefetch,
-    )
-
-
-@app.local_entrypoint()
-def overfit8m(
-    wall_cap_min: int = 90, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
-    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
-) -> None:  # fmt: skip
-    """overfit8e's layout on config overfit8_main (2 extracted hiring, 2 extracted team tech, funding, M&A, open stack,
-    tech presence) with the job-board function filter, hiring_near_credit 0.25 and 30 turns: all 8 tasks x 8 samples
-    every step, 25 steps (run.sh overfit8m sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=100 unless the shell
-    does)."""
-    launch(
-        build_plan(
-            "overfit8m", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
-        ),
-        skip_prefetch,
-    )
-
-
-@app.local_entrypoint()
 def main(
     wall_cap_min: int = 600, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
     resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
-    """The main arm: config main_arm (461 train tasks in a step-by-step schedule, 137 eval tasks), overfit8m's grading
-    with the function filter per task and free funding and M&A extras a shown text backs inside the prompt's filters,
+    """The main arm: config main_arm (461 train tasks in a step-by-step schedule, 137 eval tasks), graded with evidence
+    credit, hiring_order_gate near and hiring_near_credit 0.25, the function filter per task and free funding and M&A extras a shown text backs inside the prompt's filters,
     20 turns, 150 steps, eval at 0 and every 50 (run.sh main sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=610
     unless the shell does). The cap allows about 165 s a step plus 4 eval passes and startup; past it, continue with
     --resume-run."""
@@ -1607,19 +1482,12 @@ def discovery_eval(
 
 
 DEFAULT_CAPS = {
-    "check": 30, "tests": TESTS_TIMEOUT_MIN, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105, "overfit8e": 105,
-    "overfit1h": 40, "overfit8m": 90, "main": 600, "ttfs_eval": 90, "main_eval": 120, "ttfs": 100, "mixed": 280,
+    "check": 30, "tests": TESTS_TIMEOUT_MIN, "init": 25, "smoke": 120, "main": 600, "ttfs_eval": 90, "main_eval": 120, "ttfs": 100, "mixed": 280,
     "mixed_eval": 150, "discovery": 780, "discovery2": 780, "discovery_eval": 200,
 }  # fmt: skip
 # The GPUs and Modal timeout run.sh gives a kind when the shell sets no GTM_MODAL_GPUS or GTM_MODAL_TIMEOUT_MIN;
 # --print-plan uses them the same way.
 KIND_GPUS = {
-    "overfit": "B300:3",
-    "overfit8": "B300:5",
-    "overfit8h": "B300:5",
-    "overfit8e": "B300:5",
-    "overfit1h": "B300:5",
-    "overfit8m": "B300:5",
     "main": "B300:5",
     "ttfs_eval": "B300:2",
     "main_eval": "B300:2",
@@ -1633,12 +1501,6 @@ KIND_GPUS = {
 # The CPU cores run.sh gives a kind when the shell sets no GTM_MODAL_CPUS; the other kinds keep the default 16.
 KIND_CPUS = {"ttfs_eval": 64, "main_eval": 64, "mixed_eval": 64, "discovery_eval": 64}
 KIND_TIMEOUT_MIN = {
-    "overfit": 250,
-    "overfit8": 115,
-    "overfit8h": 115,
-    "overfit8e": 115,
-    "overfit1h": 50,
-    "overfit8m": 100,
     "main": 610,
     "ttfs_eval": 100,
     "main_eval": 130,
@@ -1653,7 +1515,7 @@ KIND_TIMEOUT_MIN = {
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a run's plan offline; launch with `modal run`.")
     parser.add_argument("--print-plan", choices=KINDS, required=True)
-    parser.add_argument("--extra", default="", help="trainer overrides, as --extra on smoke and overfit")
+    parser.add_argument("--extra", default="", help="trainer overrides, as --extra on the training kinds")
     parser.add_argument("--resume-run", default="", help="start from this run's checkpoint on the Volume")
     parser.add_argument("--resume-checkpoint", default="", help="checkpoint-N of --resume-run (default: newest)")
     parser.add_argument("--warm-start", action="store_true", help="load only --resume-run's adapters into a new run")

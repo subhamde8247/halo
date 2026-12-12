@@ -41,7 +41,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=task_set.env
 source "$here/task_set.env"
-usage="usage: $0 --model <served model name> --seed <int> [--config default|${GTM_EXT_TASK_SET}] [--tool_mode replay-or-live|replay] [--frozen_boards_dir <dir>|--no_frozen_boards] [--search_provider <name>] [--render_fallback true|false] [--rewind_as_of <day>] [--num_examples <n>] [--variant <tag>] [environment overrides, see the header]"
+usage="usage: $0 --model <served model name> --seed <int> [--config discovery_v1 (default)|default|${GTM_EXT_TASK_SET}|dev] [--tool_mode replay-or-live|replay] [--frozen_boards_dir <dir>|--no_frozen_boards] [--search_provider <name>] [--render_fallback true|false] [--rewind_as_of <day>] [--num_examples <n>] [--variant <tag>] [environment overrides, see the header]"
 model=""
 seed=""
 config="discovery_v1"
@@ -201,3 +201,20 @@ python scripts/environments/inference/eval_env.py \
   --env_kwargs "{\"tool_mode\": \"${tool_mode}\", \"snapshot_repo\": null, \"snapshot_dir\": \"${snapshot_dir}\", \"search_provider\": \"${search_provider}\", \"search_requests_per_minute\": null, \"render_fallback\": ${render_fallback}, \"rewind_as_of\": \"${rewind_as_of}\"${frozen}${overrides}}" \
   --output_path "${out_dir}/${run_name}.json" \
   --save_trajectories "${out_dir}/${run_name}.trajectories.jsonl"
+# The plain grader score beside the report's mean_reward, which also carries the tool and turn prices and the signed
+# rules' negatives: reward/objective, max(0, score) per episode, averaged as eval_sh_onebox.py's mean_objective is.
+python - "${out_dir}/${run_name}.trajectories.jsonl" <<'PY'
+import json
+import sys
+
+objectives = []
+with open(sys.argv[1], encoding="utf-8") as trajectories:
+    for line in trajectories:
+        rec = json.loads(line)
+        if rec.get("type") != "episode" or rec.get("generation_error"):
+            continue
+        score = float(((rec.get("info") or {}).get("gtm_grade") or {}).get("score", 0.0))
+        objectives.append(max(0.0, score))
+mean = sum(objectives) / len(objectives) if objectives else float("nan")
+print(f"overall: n={len(objectives)}  mean_score={mean:.3f}  (mean reward/objective: the grader's score, floored at 0)")
+PY

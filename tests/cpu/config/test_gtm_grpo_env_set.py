@@ -18,7 +18,7 @@ import gtm_grpo_onebox as box  # noqa: E402
 TTFS_RUN = "gtm-modal-ttfs-1210-2029-7b41"
 PLAN_KEYS = {
     "kind", "run_name", "recipe", "servers", "init_only", "local_frozen_boards", "overrides", "wall_cap_min",
-    "max_model_len", "expect_transport", "whitecircle", "resume",
+    "max_model_len", "expect_transport", "whitecircle", "resume", "runs_bucket",
 }  # fmt: skip
 
 

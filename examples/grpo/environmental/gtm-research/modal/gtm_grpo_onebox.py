@@ -11,7 +11,7 @@ trainer on the rest, weight sync over NCCL on localhost.
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=610 modal run gtm_grpo_onebox.py::main     # main arm, 150 steps, 20 turns
     GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=100 modal run gtm_grpo_onebox.py::ttfs_eval  # tt_fs_v3 eval x 3, no step
     GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=130 modal run gtm_grpo_onebox.py::main_eval  # main_arm eval x 3, no step
-    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=110 modal run gtm_grpo_onebox.py::ttfs --extra=--max_steps=20  # stage 1
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=610 modal run gtm_grpo_onebox.py::ttfs     # tt_fs_v3, 150 steps, 20 turns
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=290 modal run gtm_grpo_onebox.py::mixed     # mixed_v1, 50 steps, 30 turns
     GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=160 modal run gtm_grpo_onebox.py::mixed_eval  # mixed_v1 eval x 3
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=790 modal run gtm_grpo_onebox.py::discovery  # discovery_v1, 150 steps
@@ -65,9 +65,16 @@ VLLM_PROCESS_ENV = {
 HF_SYNC_ENV = "/opt/hf-sync"
 HF_HUB_PIN = "huggingface_hub==2.6.0"
 
-# Modal secret names, as README.md names them.
-HF_SECRET = "huggingface"  # HF_TOKEN, with write access to RUNS_BUCKET
-SEARCH_SECRET = "gtm-search"  # LINKUP_PAUSE_API_KEY (the recipes' provider), TAVILY_API_KEY, LINKUP_REWIND_API_KEY
+# Modal secret and Volume names, as README.md names them; another workspace overrides them from the launching shell.
+HF_SECRET = os.environ.get("GTM_MODAL_HF_SECRET", "huggingface")
+SEARCH_SECRET = os.environ.get("GTM_MODAL_SEARCH_SECRET", "gtm-search")
+VOLUME_NAME = os.environ.get("GTM_MODAL_VOLUME", "halo-runs")
+# The keys each secret must hold, for the launch-time check's message.
+SECRET_KEYS = {
+    HF_SECRET: "HF_TOKEN (read access while the gtm-research datasets are private; write access to GTM_RUNS_BUCKET "
+    "when that is set)",
+    SEARCH_SECRET: "LINKUP_PAUSE_API_KEY (the recipes' and eval.sh's search provider)",
+}
 SEARCH_KEYS = {
     "tavily": "TAVILY_API_KEY",
     "firecrawl": "FIRECRAWL_API_KEY",
@@ -75,7 +82,9 @@ SEARCH_KEYS = {
     "linkup_pause": "LINKUP_PAUSE_API_KEY",
     "linkup_rewind": "LINKUP_REWIND_API_KEY",
 }
-RUNS_BUCKET = "subham8247/gtm-research-runs"
+# The HF bucket the log sync uploads to, read in the launching shell and carried in the plan; unset or empty keeps the
+# logs on the Volume only. run.sh sets the owner's bucket when it finds the owner's halo-gtm checkout.
+RUNS_BUCKET = os.environ.get("GTM_RUNS_BUCKET", "")
 # GTM_MODAL_WHITECIRCLE=1 attaches this secret (WHITECIRCLE_API_KEY) to the trainer, for a recipe with a whitecircle
 # reward term. Off by default, so launches without the secret in the Modal workspace are unchanged.
 WHITECIRCLE_SECRET = "whitecircle"
@@ -323,7 +332,7 @@ tests_image = (
 )
 
 app = modal.App("halo-gtm-grpo-onebox")
-volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
+volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
 hf_secret = modal.Secret.from_name(HF_SECRET)
 search_secret = modal.Secret.from_name(SEARCH_SECRET)
 train_secrets = [hf_secret, search_secret, *([modal.Secret.from_name(WHITECIRCLE_SECRET)] if WHITECIRCLE else [])]
@@ -433,16 +442,17 @@ def slice_rows(lines: list[str], slice_name: str) -> list[dict[str, str]]:
 
 
 class RunLogs:
-    """The run's log folder on local disk, copied whole to the Volume and the runs bucket every LOG_SYNC_S seconds
-    and at exit: train.log, metrics.log, trainer_gpu.csv, server_gpu.csv, config.yaml,
+    """The run's log folder on local disk, copied whole to the Volume, and to ``bucket`` when one is named, every
+    LOG_SYNC_S seconds and at exit: train.log, metrics.log, trainer_gpu.csv, server_gpu.csv, config.yaml,
     init_check.log, plus server.log (server<i>.log past the first), gpu.csv (every GPU), preflight.txt, status.json
     and, once a step logs task/<task_id>/* keys (slice_by_task), per_task_rewards.csv. Each sync also uploads the
     per-step completion parquets the trainer wrote under the Volume's checkpoints/completions that are new or changed
     since the last sync, to completions/ in the bucket."""
 
-    def __init__(self, name: str, servers: int) -> None:
+    def __init__(self, name: str, servers: int, bucket: str = "") -> None:
         self.name = name
         self.servers = servers
+        self.bucket = bucket
         self.local = Path(LOCAL_ROOT) / "runs" / name
         self.on_volume = Path(DATA_ROOT) / "runs" / name
         self.local.mkdir(parents=True, exist_ok=True)
@@ -508,6 +518,8 @@ class RunLogs:
             files = sorted(p for p in self.local.iterdir() if p.is_file())
             for file in files:
                 shutil.copy2(file, self.on_volume / file.name)
+            if not self.bucket:
+                return
             completions = self._new_completions()
             pairs = [(str(f), f"runs/{self.name}/{f.name}") for f in files]
             pairs += [(str(f), remote) for f, remote, _ in completions]
@@ -515,17 +527,17 @@ class RunLogs:
                 f"{HF_SYNC_ENV}/bin/python",
                 "-c",
                 BUCKET_UPLOAD,
-                RUNS_BUCKET,
+                self.bucket,
                 *(x for pair in pairs for x in pair),
             ]
             try:
                 result = subprocess.run(upload, capture_output=True, text=True, timeout=300)
                 if result.returncode != 0:
-                    logger.warning(f"log upload to {RUNS_BUCKET} failed: {result.stderr.strip()[-500:]}")
+                    logger.warning(f"log upload to {self.bucket} failed: {result.stderr.strip()[-500:]}")
                 else:
                     self._uploaded.update(key for _, _, key in completions)
             except subprocess.TimeoutExpired:
-                logger.warning(f"log upload to {RUNS_BUCKET} timed out")
+                logger.warning(f"log upload to {self.bucket} timed out")
 
 
 def start(cmd: list[str], env: dict[str, str], cwd: str, log: Path, echo: bool) -> subprocess.Popen:
@@ -763,7 +775,7 @@ def train(plan: dict) -> int:
     started = time.monotonic()
     deadline = started + plan["wall_cap_min"] * 60
     servers_n = plan["servers"]
-    logs = RunLogs(plan["run_name"], servers_n)
+    logs = RunLogs(plan["run_name"], servers_n, plan.get("runs_bucket", ""))
     procs: list[subprocess.Popen] = []
     gpu_logger = trainer = None
     status, reason = 1, "did not start"
@@ -855,9 +867,7 @@ def train(plan: dict) -> int:
         logs.close()
         volume.commit()
         logger.info(f"{plan['run_name']}: exit {status} ({reason}) after {wall_min:.1f} min")
-        logger.info(
-            f"logs: hf://buckets/{RUNS_BUCKET}/runs/{plan['run_name']} and Volume halo-runs /runs/{plan['run_name']}"
-        )
+        logger.info(f"logs: {logs_location(plan)}")
     return status
 
 
@@ -1001,6 +1011,7 @@ def build_plan(
         "expect_transport": expect_transport,
         "whitecircle": WHITECIRCLE,
         "resume": resume,
+        "runs_bucket": RUNS_BUCKET,
     }
     if env:
         plan["env_set"] = env
@@ -1248,7 +1259,7 @@ def log_plan(plan: dict) -> None:
                 "rounds continue, and max_steps counts from the source run's step 0"
             )
             which = resume["checkpoint"] or "the newest checkpoint-N with trainer_state.json, picked in the container"
-            lines.append(f"resume from Volume halo-runs {root}/ ({which}): {what}")
+            lines.append(f"resume from Volume {VOLUME_NAME} {root}/ ({which}): {what}")
         cmd = trainer_command(
             nproc, "<run>/config.yaml", f"{DATA_ROOT}/runs/{plan['run_name']}/checkpoints", overrides
         )
@@ -1258,14 +1269,43 @@ def log_plan(plan: dict) -> None:
                 f"no eval in this run; score a checkpoint with: bash run.sh {scorer} --resume-run {plan['run_name']} "
                 "--resume-checkpoint checkpoint-<N> --warm-start"
             )
-    lines.append(f"logs and per-step completions: hf://buckets/{RUNS_BUCKET}/runs/{plan['run_name']}/ every {LOG_SYNC_S} s "
-                 f"and at exit; Volume halo-runs /runs/{plan['run_name']}/ (checkpoints there only)")  # fmt: skip
+    lines.append(f"logs and per-step completions, every {LOG_SYNC_S} s and at exit: {logs_location(plan)} "
+                 "(checkpoints on the Volume only)")  # fmt: skip
     logger.info("\n".join(lines))
+
+
+def logs_location(plan: dict) -> str:
+    volume_path = f"Volume {VOLUME_NAME} /runs/{plan['run_name']}/"
+    bucket = plan.get("runs_bucket")
+    return (
+        f"hf://buckets/{bucket}/runs/{plan['run_name']}/ and {volume_path}"
+        if bucket
+        else f"{volume_path} (no HF bucket)"
+    )
+
+
+def missing_secret_message(name: str) -> str:
+    """Why a launch stops when the workspace has no Modal secret ``name``, naming the keys it must hold."""
+    return (
+        f"Modal secret {name!r} is not in this workspace. Create it with the keys it must hold: "
+        f"{SECRET_KEYS.get(name, 'see README.md')}. Point at another name with GTM_MODAL_HF_SECRET or "
+        "GTM_MODAL_SEARCH_SECRET."
+    )
+
+
+def require_secrets(names: list[str]) -> None:
+    """Stop before any container starts when the workspace lacks one of the Modal secrets ``names``."""
+    for name in names:
+        try:
+            modal.Secret.from_name(name).hydrate()
+        except modal.exception.NotFoundError:
+            raise SystemExit(missing_secret_message(name)) from None
 
 
 def launch(plan: dict, skip_prefetch: bool) -> None:
     reject_layout(plan)
     log_plan(plan)
+    require_secrets([HF_SECRET, SEARCH_SECRET] + ([WHITECIRCLE_SECRET] if plan["whitecircle"] else []))
     if not skip_prefetch:
         prefetch.remote((CHECKOUT / plan["recipe"]).read_text(encoding="utf-8"))
     status = train.remote(plan)
@@ -1371,14 +1411,14 @@ def main_eval(
 
 @app.local_entrypoint()
 def ttfs(
-    wall_cap_min: int = 100, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    wall_cap_min: int = 600, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
     resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
 ) -> None:  # fmt: skip
     """GRPO on config tt_fs_v3 (a 150-step schedule of 8 tasks a step, read in order) from the base model, the main
     arm's layout and turns at learning rate 1e-5, graded as ttfs_eval grades plus progress_credit. No eval in the run;
-    ttfs_eval scores its checkpoints. Stages stop early with --extra=--max_steps=N and continue with --resume-run. The defaults fit stage 1,
-    20 steps at about 200 s plus startup (run.sh ttfs sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=110 unless
-    the shell does); steps 20 to 50 take --wall-cap-min 140 in GTM_MODAL_TIMEOUT_MIN=150."""
+    ttfs_eval scores its checkpoints. The defaults fit the whole 150-step schedule, about 510 min (run.sh ttfs sets
+    GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=610 unless the shell does); a run stopped early stops with
+    --extra=--max_steps=N and continues with --resume-run."""
     launch(
         build_plan("ttfs", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set),
         skip_prefetch,
@@ -1482,7 +1522,7 @@ def discovery_eval(
 
 
 DEFAULT_CAPS = {
-    "check": 30, "tests": TESTS_TIMEOUT_MIN, "init": 25, "smoke": 120, "main": 600, "ttfs_eval": 90, "main_eval": 120, "ttfs": 100, "mixed": 280,
+    "check": 30, "tests": TESTS_TIMEOUT_MIN, "init": 25, "smoke": 120, "main": 600, "ttfs_eval": 90, "main_eval": 120, "ttfs": 600, "mixed": 280,
     "mixed_eval": 150, "discovery": 780, "discovery2": 780, "discovery_eval": 200,
 }  # fmt: skip
 # The GPUs and Modal timeout run.sh gives a kind when the shell sets no GTM_MODAL_GPUS or GTM_MODAL_TIMEOUT_MIN;
@@ -1504,7 +1544,7 @@ KIND_TIMEOUT_MIN = {
     "main": 610,
     "ttfs_eval": 100,
     "main_eval": 130,
-    "ttfs": 110,
+    "ttfs": 610,
     "mixed": 290,
     "mixed_eval": 160,
     "discovery": 790,

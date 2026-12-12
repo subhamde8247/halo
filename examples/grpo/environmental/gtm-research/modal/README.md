@@ -26,6 +26,28 @@ This folder runs gtm_research training and evaluation on Modal. Each job is one 
 3. The three private HuggingFace datasets, built and uploaded by `publish_hf.sh` in gtm_bench:
    `subham8247/gtm-research-rl`, `subham8247/gtm-research-web-snapshot` and `subham8247/gtm-research-frozen-boards`.
 
+## For organisers
+
+The launchers need nothing outside this repo but `pip install modal` and a Modal account. Without the owner's halo-gtm checkout (`GTM_BENCH`), `run.sh` and `run_eval_sh.sh` launch with `python -m modal` from `PATH` (`MODAL_PYTHON` names another python), skip the owner's gtm_bench secret scan with a one-line notice, and keep every log and checkpoint on the Volume. `modal_client.sh` holds that choice.
+
+Prerequisites in your workspace:
+
+- 5 x B300 for each training stage. The two stages behind the shipped adapter took about 770 minutes together, about 64 B300-hours.
+- A Modal secret holding `LINKUP_PAUSE_API_KEY` (default name `gtm-search`, or set `GTM_MODAL_SEARCH_SECRET`) and one holding `HF_TOKEN` (default `huggingface`, or set `GTM_MODAL_HF_SECRET`). The token needs read access to the three datasets while they are private. The launch stops before any container starts when either secret is missing, naming the keys it must hold.
+- The Volume is `halo-runs` unless `GTM_MODAL_VOLUME` names another; it is created when missing.
+- `GTM_RUNS_BUCKET=<namespace>/<bucket>` adds the HF bucket log sync, with an `HF_TOKEN` that can write there. It is off unless set.
+
+Retrain the shipped adapter in two commands, each on 5 B300s:
+
+```bash
+cd examples/grpo/environmental/gtm-research/modal
+bash run.sh ttfs                                     # stage 1: 150 steps from the base model, about 510 min
+bash run.sh mixed --resume-run <ttfs run> --resume-checkpoint checkpoint-150 --warm-start \
+  --extra=--max_steps=45                             # stage 2: 45 steps from stage 1's adapters, about 260 min
+```
+
+The ttfs kind's cap is 600 min in a 610 min Modal timeout, under Modal's 24 h limit. If stage 1 stops early anyway (a preemption or the cap), `bash run.sh ttfs --resume-run <ttfs run>` continues it from its newest finished checkpoint in a new run folder; stage 2 then takes that run's name. Stage 2's checkpoint-45 on the Volume is the shipped adapter. Score it with `bash run_eval_sh.sh full --adapter-run <mixed run> --adapter-checkpoint checkpoint-45`.
+
 ## Stopping a run
 
 Ctrl-C in the terminal that started it stops the local entrypoint, which cancels the container. To stop a detached or orphaned run:
@@ -39,7 +61,7 @@ modal app stop halo-gtm-grpo-onebox     # stops every container of the app
 
 `gtm_grpo_onebox.py` runs environmental GRPO for gpt-oss-20b in one Modal container. vLLM gets GPU 0 and the trainer gets the rest (four ranks on 5 GPUs for the training kinds, one on 2 GPUs for the eval kinds), and weights sync over NCCL on localhost. The image follows "Online and environmental GRPO" in `human-docs/modal.md` from Halo PR #447: the `blackwell-1.3.0` trainer image, plus the `vllm-0.32.0-1.3.0` image's packages copied into `/opt/vllm-env`. The vLLM patches, the NCCL pickle shim and both gpt-oss parser plugins go under `/opt`. A `vllm-python` wrapper restores the vLLM image's own environment (`PYTHONPATH`, `PYTHONSAFEPATH`, `VLLM_NCCL_SO_PATH` and the three `VLLM_*` flags). It also drops the trainer image's `dist-packages` folders from `LD_LIBRARY_PATH`, so vLLM's torch can't load the trainer's libraries.
 
-Launch with the `ner` pyenv interpreter, which has Modal 1.7.0 and your `modal token`. `halo-gtm/.venv` has no Modal. It uses the two secrets above, and the `HF_TOKEN` in `huggingface` needs write access to the runs bucket. A recipe with a `source: whitecircle` reward term also needs `GTM_MODAL_WHITECIRCLE=1` in the launching shell, which attaches a third secret, `whitecircle` (`modal secret create whitecircle WHITECIRCLE_API_KEY=<your key>`), to the trainer only; the launcher refuses such a recipe without the switch.
+Launch with the `ner` pyenv interpreter, which has Modal 1.7.0 and your `modal token`. `halo-gtm/.venv` has no Modal. It uses the two secrets above, and the `HF_TOKEN` in `huggingface` needs write access to the runs bucket when `GTM_RUNS_BUCKET` is set (`run.sh` sets the owner's bucket when it finds the owner's halo-gtm checkout). A recipe with a `source: whitecircle` reward term also needs `GTM_MODAL_WHITECIRCLE=1` in the launching shell, which attaches a third secret, `whitecircle` (`modal secret create whitecircle WHITECIRCLE_API_KEY=<your key>`), to the trainer only; the launcher refuses such a recipe without the switch.
 
 ```bash
 cd examples/grpo/environmental/gtm-research/modal
@@ -65,7 +87,7 @@ bash run.sh main_eval
 bash run.sh main_eval --resume-run <run> --resume-checkpoint checkpoint-N --warm-start
 ```
 
-`ttfs` trains on config `tt_fs_v3` with `gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml`: the main arm's layout (5 B300s, 1 server and 4 trainer ranks), model, LoRA, 8 tasks x 8 samples a step, 20 turns and token caps, at learning rate 1e-5, from the base model. The train split is a fixed 150-step schedule read in order (`shuffle_dataset: false`). It grades as `ttfs_eval` does and also pays `progress_credit` (funding_screen 0.15, team_tech_norm 0.10), which the eval recipe leaves out. The recipe's `max_steps` is the schedule's 150; a stage stops earlier with `--extra=--max_steps=N` and the next one continues with `--resume-run`. `constant_with_warmup` reads no `max_steps`, so the staged run's learning rate matches a full run's at every step, and a checkpoint every 5 steps lands on each stage's end. The run holds no eval: with 4 trainer ranks, 3 samples a task fails TRL's check that `per_device_eval_batch_size` x ranks divides by `num_generations_eval`, and `packed_microbatch_tokens` needs `per_device_eval_batch_size: 1`. `ttfs_eval --resume-run <run> --resume-checkpoint checkpoint-N --warm-start` scores a checkpoint in the base eval's setup instead. Each training step's episodes land in `completions/completions_<step>/rank<r>.parquet` (`<step>` five digits, `<r>` 00 to 03) under the run's bucket folder within one 180 s sync, and `per_task_rewards.csv` holds the per-task slices. The defaults (100 min cap, 110 min Modal timeout) fit stage 1:
+`ttfs` trains on config `tt_fs_v3` with `gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml`: the main arm's layout (5 B300s, 1 server and 4 trainer ranks), model, LoRA, 8 tasks x 8 samples a step, 20 turns and token caps, at learning rate 1e-5, from the base model. The train split is a fixed 150-step schedule read in order (`shuffle_dataset: false`). It grades as `ttfs_eval` does and also pays `progress_credit` (funding_screen 0.15, team_tech_norm 0.10), which the eval recipe leaves out. The recipe's `max_steps` is the schedule's 150; a stage stops earlier with `--extra=--max_steps=N` and the next one continues with `--resume-run`. `constant_with_warmup` reads no `max_steps`, so the staged run's learning rate matches a full run's at every step, and a checkpoint every 5 steps lands on each stage's end. The run holds no eval: with 4 trainer ranks, 3 samples a task fails TRL's check that `per_device_eval_batch_size` x ranks divides by `num_generations_eval`, and `packed_microbatch_tokens` needs `per_device_eval_batch_size: 1`. `ttfs_eval --resume-run <run> --resume-checkpoint checkpoint-N --warm-start` scores a checkpoint in the base eval's setup instead. Each training step's episodes land in `completions/completions_<step>/rank<r>.parquet` (`<step>` five digits, `<r>` 00 to 03) under the run's bucket folder within one 180 s sync, and `per_task_rewards.csv` holds the per-task slices. The defaults (600 min cap, 610 min Modal timeout) fit the whole 150-step schedule, about 510 min; a run stopped early continues with `--resume-run` and no `--warm-start`. Staged, with evals between stages:
 
 ```bash
 bash run.sh ttfs --extra=--max_steps=20                       # stage 1: steps 1 to 20, saves at 5, 10, 15, 20
@@ -123,7 +145,7 @@ Every entrypoint first downloads the recipe's model, datasets and frozen boards 
 
 GPU options and Modal's timeout are fixed when the app is defined, so they come from the shell: `GTM_MODAL_GPUS` (default `B300:2`; a list is tried in order. Training does not run on a B200: the image's FlashAttention-4 backward has no kernel for it) and `GTM_MODAL_TIMEOUT_MIN` (default 240, at least the cap plus 10), and so does `GTM_MODAL_CPUS` (default 16; `run.sh ttfs_eval`, `run.sh main_eval` and `run.sh mixed_eval` set 64). `run.sh overfit` defaults them to `B200:3,B300:3` and 250 for the overfit's 240 min cap, unless the shell sets them. The launch refuses a GPU option that leaves no trainer GPU. `modal run` builds images before a local entrypoint runs, so the offline dry run is `--print-plan` and not a flag on the entrypoints.
 
-Logs go to `hf://buckets/subham8247/gtm-research-runs/runs/<run name>/` every 180 s and at exit: `train.log`, `metrics.log` (the metric lines of `train.log`), `trainer_gpu.csv`, `server_gpu.csv`, `config.yaml` and `init_check.log`. The two GPU CSVs are one `nvidia-smi -l 1` over every GPU, split by index, so the server's rows are GPU 0 and not a separate machine. The run also writes `server.log`, `gpu.csv`, `preflight.txt` (GPUs, NVLink topology, `/dev/shm` and disk, memory) and `status.json` (exit code, reason, wall minutes). Every file is also copied to the Volume at `/runs/<run name>/`. Each sync also uploads the per-step completion parquets the trainer wrote since the last one to `completions/completions_<step>/rank<r>.parquet` under the same bucket folder. Checkpoints go only to the Volume, at `/runs/<run name>/checkpoints`.
+Logs go to the Volume at `/runs/<run name>/` every 180 s and at exit, and to `hf://buckets/<GTM_RUNS_BUCKET>/runs/<run name>/` when `GTM_RUNS_BUCKET` names a bucket: `train.log`, `metrics.log` (the metric lines of `train.log`), `trainer_gpu.csv`, `server_gpu.csv`, `config.yaml` and `init_check.log`. The two GPU CSVs are one `nvidia-smi -l 1` over every GPU, split by index, so the server's rows are GPU 0 and not a separate machine. The run also writes `server.log`, `gpu.csv`, `preflight.txt` (GPUs, NVLink topology, `/dev/shm` and disk, memory) and `status.json` (exit code, reason, wall minutes). With a bucket, each sync also uploads the per-step completion parquets the trainer wrote since the last one to `completions/completions_<step>/rank<r>.parquet` under the same bucket folder. Checkpoints go only to the Volume, at `/runs/<run name>/checkpoints`.
 
 ### Continuing from a saved checkpoint
 

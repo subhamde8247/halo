@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Launches one gtm_grpo_onebox.py entrypoint on Modal after scanning the files it uploads for secrets: gtm_bench's
-# publish scan over a copy of the staged checkout.
+# Launches one gtm_grpo_onebox.py entrypoint on Modal. In the owner's setup it first scans the files it uploads for
+# secrets: gtm_bench's publish scan over a copy of the staged checkout.
 #   bash run.sh <check|tests|init|smoke|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [entrypoint flags...]
-# GTM_BENCH is the gtm_bench checkout (default ../../../../../../halo-gtm); its .venv-modal holds the Modal client.
+# GTM_BENCH, MODAL_PYTHON and GTM_RUNS_BUCKET: see modal_client.sh. A clean checkout needs only `pip install modal`.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-GTM_BENCH="${GTM_BENCH:-$(cd "$here/../../../../../../halo-gtm" && pwd)}"
-PY="$GTM_BENCH/.venv-modal/bin/python"
+# shellcheck source=modal_client.sh
+source "$here/modal_client.sh"
 kind="${1:?usage: run.sh <check|tests|init|smoke|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [flags]}"
 shift
-stage="$(mktemp -d "${TMPDIR:-/tmp}/gtm-modal-stage.XXXXXX")"
-trap 'rm -rf "$stage"' EXIT
-(cd "$here" && "$PY" - "$stage" "$kind" <<'PY'
+if [ "$owner_setup" = 1 ]; then
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/gtm-modal-stage.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  (cd "$here" && "$PY" - "$stage" "$kind" <<'PY'
 import shutil
 import sys
 from pathlib import Path
@@ -32,10 +33,11 @@ for path in box.CHECKOUT.rglob("*"):
     count += 1
 sys.stdout.write(f"staged {count} files for the scan\n")
 PY
-)
-(set -a; [ -f "$GTM_BENCH/.secrets" ] && source "$GTM_BENCH/.secrets"; set +a
- cd "$GTM_BENCH" && .venv/bin/python -W ignore -m gtm_bench.publish scan "$stage") \
-  || { echo "the secret scan flagged the staged checkout; nothing was uploaded" >&2; exit 1; }
+  )
+  secret_scan "$stage"
+else
+  skip_scan_notice
+fi
 export MODAL_IMAGE_BUILDER_VERSION="${MODAL_IMAGE_BUILDER_VERSION:-2025.06}"
 # GPUs and Modal's timeout are fixed when gtm_grpo_onebox.py is imported, so each kind's layout and cap are set here;
 # a value already in the shell wins.
@@ -62,11 +64,11 @@ if [ "$kind" = main_eval ]; then
   export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-130}"
   export GTM_MODAL_CPUS="${GTM_MODAL_CPUS:-64}"
 fi
-# ttfs: the main arm's layout on tt_fs_v3, sized for stage 1 (--extra=--max_steps=20): its 100 min cap plus
-# STOP_GRACE_MIN. Steps 20 to 50 need GTM_MODAL_TIMEOUT_MIN=150 with --wall-cap-min=140.
+# ttfs: the main arm's layout on tt_fs_v3, the whole 150-step schedule (about 510 min): its 600 min cap plus
+# STOP_GRACE_MIN.
 if [ "$kind" = ttfs ]; then
   export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
-  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-110}"
+  export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-610}"
 fi
 # mixed: ttfs's layout on mixed_v1, 50 steps at 30 turns, about 300 s a step plus startup: its 280 min cap plus
 # STOP_GRACE_MIN.

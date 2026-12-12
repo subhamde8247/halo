@@ -8,7 +8,7 @@ extra eval.sh flag goes through --extra and is printed in the plan.
     bash run_eval_sh.sh full                                          # base model, every test row, seeds 0,1,2
     bash run_eval_sh.sh full --adapter-run <run> --adapter-checkpoint checkpoint-45
 
-An adapter checkpoint on the Volume (halo-runs /runs/<run>/checkpoints/checkpoint-N) is merged into the base with
+An adapter checkpoint on the Volume (GTM_MODAL_VOLUME, default halo-runs; /runs/<run>/checkpoints/checkpoint-N) is merged into the base with
 scripts/after_training/merge_peft_adapters.py first, since a gpt-oss expert-LoRA adapter is folded by the streaming
 merge and not served by vLLM's --enable-lora; the merged copy is what a judge would download from the Hub.
 The seeds run as concurrent eval.sh processes against the one server; their shared snapshot cache is safe to share
@@ -150,7 +150,7 @@ def log_plan(plan: dict) -> None:
         f"run {plan['run_name']}: 1 x {GPU}, {timeout} min cap, image {box.TRAINER_IMAGE} + {box.VLLM_IMAGE} pieces",
         f"model: {plan['served_name']}"
         + (
-            f" (merge of Volume halo-runs /runs/{plan['adapter']['run']}/checkpoints/{plan['adapter']['checkpoint']}"
+            f" (merge of Volume {box.VOLUME_NAME} /runs/{plan['adapter']['run']}/checkpoints/{plan['adapter']['checkpoint']}"
             f" into {BASE_MODEL})"
             if plan["adapter"]
             else ""
@@ -162,7 +162,7 @@ def log_plan(plan: dict) -> None:
             for s in plan["seeds"]
         ),
         f"keys passed to eval.sh: {', '.join(sorted(KEPT_KEYS))}; dropped: {', '.join(sorted(DROPPED_KEYS))}",
-        f"results: Volume halo-runs /runs/{plan['run_name']}/",
+        f"results: Volume {box.VOLUME_NAME} /runs/{plan['run_name']}/",
     ]
     box.logger.info("\n".join(lines))
 
@@ -240,7 +240,7 @@ def run_in_container(plan: dict) -> int:
         (local / "status.json").write_text(json.dumps(status))
         subprocess.run(["cp", "-r", f"{local}/.", str(out_dir)], check=False)
         box.volume.commit()
-        box.logger.info(f"{plan['run_name']}: {status}; results in Volume halo-runs /runs/{plan['run_name']}/")
+        box.logger.info(f"{plan['run_name']}: {status}; results in Volume {box.VOLUME_NAME} /runs/{plan['run_name']}/")
     return int(status["exit"])
 
 
@@ -275,6 +275,7 @@ def smoke(
 ) -> None:
     plan = build_plan("smoke", seeds, num_examples, adapter_run, adapter_checkpoint, extra, max_model_len)
     log_plan(plan)
+    box.require_secrets([box.HF_SECRET, box.SEARCH_SECRET])
     if code := run_smoke.remote(plan):
         raise SystemExit(code)
 
@@ -289,6 +290,7 @@ def full(
 ) -> None:
     plan = build_plan("full", seeds, 0, adapter_run, adapter_checkpoint, extra, max_model_len)
     log_plan(plan)
+    box.require_secrets([box.HF_SECRET, box.SEARCH_SECRET])
     if code := run_full.remote(plan):
         raise SystemExit(code)
 

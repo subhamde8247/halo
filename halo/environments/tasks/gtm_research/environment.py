@@ -31,7 +31,12 @@ from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome, Trajectory, engine_view
 from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment
 from halo.environments.rollout_config import VALID_REASONING_EFFORTS
-from halo.environments.tasks.gtm_research.call_history import episode_calls, fetched_contents, repeated_calls
+from halo.environments.tasks.gtm_research.call_history import (
+    episode_calls,
+    fetched_contents,
+    refetched_calls,
+    repeated_calls,
+)
 from halo.environments.tasks.gtm_research.context_budget import (
     CHARS_PER_TOKEN,
     DEFAULT_BUDGET_WRAP_UP_FRAC,
@@ -60,9 +65,11 @@ from halo.environments.tasks.gtm_research.grading import (
     check_count_near_shown,
     check_gold_gated_share,
     check_neutral_backed_extras,
+    check_padding_penalty_by_rule,
     check_padding_rules,
     check_progress_credit,
     check_team_unbacked_gold_credit,
+    discovered_gold,
     discovery_share,
     grade,
     parse_answer,
@@ -190,10 +197,12 @@ FROZEN_ANSWERS_KEY = "frozen_board_answers"
 BELOW_CHANCE_COMPONENT = "below_chance"
 # The shaping component progress_credit pays, logged as reward/progress_credit apart from reward/objective.
 PROGRESS_CREDIT_COMPONENT = "progress_credit"
-# The training-only terms discovery_weight, padding_penalty and repeat_penalty pay, each logged as reward/<name>.
+# The training-only terms discovery_weight, padding_penalty, repeat_penalty and refetch_penalty pay, each logged as
+# reward/<name>.
 DISCOVERY_COMPONENT = "discovery"
 PADDING_PENALTY_COMPONENT = "padding_penalty"
 REPEAT_PENALTY_COMPONENT = "repeat_penalty"
+REFETCH_PENALTY_COMPONENT = "refetch_penalty"
 TOOL_NAME_REPAIRS_KEY = "tool_name_repairs"
 GRADE_KEY = "gtm_grade"
 DROPPED_CALLS_KEY = "dropped_tool_calls"
@@ -405,6 +414,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         DISCOVERY_COMPONENT,
         PADDING_PENALTY_COMPONENT,
         REPEAT_PENALTY_COMPONENT,
+        REFETCH_PENALTY_COMPONENT,
     )
     requires_answer = True
 
@@ -475,8 +485,11 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         padding_penalty: float = 0.0,
         padding_penalty_cap: float = 0.2,
         padding_penalty_rules: Sequence[str] = tuple(DISCOVERY_RULES),
+        padding_penalty_by_rule: Mapping[str, float] | None = None,
         repeat_penalty: float = 0.0,
         repeat_penalty_cap: float = 0.1,
+        refetch_penalty: float = 0.0,
+        refetch_penalty_cap: float = 0.0,
         clean_replayed_reasoning: bool = False,
         fit_job_board_pages: bool = False,
         **kwargs,
@@ -556,12 +569,17 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         priced score), so its reward is (1 - w) x score + w x share; the share reads only fetch_page results.
         ``padding_penalty`` (per item, >= 0) and ``padding_penalty_cap``, training only, need ``evidence_credit`` on:
         an episode of a rule in ``padding_penalty_rules`` (grading's ``PADDING_RULES``) pays the shaping component
-        ``padding_penalty`` = -min(cap, penalty x the evidence grade's unsupported extras). ``repeat_penalty`` and
-        ``repeat_penalty_cap``, training only, every rule: -min(cap, penalty x call_history's ``repeated_calls``), a
-        call identical to an earlier one whose good result was still whole in the prompt. Neither penalty takes the
-        grade's reward (priced score and grade shaping) below 0. Each logs ``episode/discovery_share``,
-        ``episode/padded_items`` or ``episode/repeat_calls``; ``outcome/score`` stays the plain score, and at 0 each is
-        off. ``clean_replayed_reasoning``: the reasoning later prompts
+        ``padding_penalty`` = -min(cap, penalty x the evidence grade's unsupported extras); ``padding_penalty_by_rule``
+        maps rules of ``padding_penalty_rules`` to a per-item penalty that replaces ``padding_penalty`` for them.
+        ``repeat_penalty`` and ``repeat_penalty_cap``, training only, every rule: -min(cap, penalty x call_history's
+        ``repeated_calls``), a call identical to an earlier one whose good result was still whole in the prompt.
+        ``refetch_penalty`` and ``refetch_penalty_cap``, training only, every rule: -min(cap, penalty x call_history's
+        ``refetched_calls`` that ``repeat_penalty`` did not already charge), a fetch of a page, offset and query string
+        fetched before with a good result whose page names no gold item new to the episode under ``discovery_share``'s
+        rule (outside ``DISCOVERY_RULES``, or with nothing measured, no page names one). No penalty takes the grade's
+        reward (priced score and grade shaping) below 0. Each logs ``episode/discovery_share``,
+        ``episode/padded_items``, ``episode/repeat_calls`` or ``episode/refetch_calls``; ``outcome/score`` stays the
+        plain score, and at 0 each is off. ``clean_replayed_reasoning``: the reasoning later prompts
         replay (``keep_reasoning_across_turns`` or ``carry_reasoning``) loses the channel and role names the reasoning
         parser leaves at its ends (:func:`strip_reasoning_channel_names`); the turn's own reasoning, tokens and grade
         are unchanged. Needs one of those two settings; off replays the text as parsed. ``fit_job_board_pages``: a
@@ -655,6 +673,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             count_rules = check_count_near_shown(count_near_shown)
             progress_weights = check_progress_credit(progress_credit or {})
             padding_rules = check_padding_rules(padding_penalty_rules)
+            padding_by_rule = check_padding_penalty_by_rule(padding_penalty_by_rule or {})
         except ValueError as exc:
             raise ValueError(f"{owner}: {exc}") from None
         if function_filter != "off" and tool_view != "v2":
@@ -670,13 +689,33 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         if progress_weights and evidence_credit != "on":
             raise ValueError(f"{owner}: progress_credit reads the episode's evidence, so it needs evidence_credit: on")
         require_finite(owner, ge=0, le=1, discovery_weight=discovery_weight)
-        require_finite(owner, ge=0, padding_penalty=padding_penalty, repeat_penalty=repeat_penalty)
         require_finite(
-            owner, ge=0, le=1, padding_penalty_cap=padding_penalty_cap, repeat_penalty_cap=repeat_penalty_cap
+            owner,
+            ge=0,
+            padding_penalty=padding_penalty,
+            repeat_penalty=repeat_penalty,
+            refetch_penalty=refetch_penalty,
         )
-        if padding_penalty and evidence_credit != "on":
+        require_finite(
+            owner,
+            ge=0,
+            le=1,
+            padding_penalty_cap=padding_penalty_cap,
+            repeat_penalty_cap=repeat_penalty_cap,
+            refetch_penalty_cap=refetch_penalty_cap,
+        )
+        if (padding_penalty or any(padding_by_rule.values())) and evidence_credit != "on":
             raise ValueError(
                 f"{owner}: padding_penalty counts the evidence grade's unsupported extras, so it needs evidence_credit: on"
+            )
+        if set(padding_by_rule) - padding_rules:
+            raise ValueError(
+                f"{owner}: padding_penalty_by_rule names {', '.join(sorted(set(padding_by_rule) - padding_rules))}, "
+                "which padding_penalty_rules leaves out; add them there or drop them"
+            )
+        if refetch_penalty and not refetch_penalty_cap:
+            raise ValueError(
+                f"{owner}: refetch_penalty charges nothing under refetch_penalty_cap 0; set a cap above 0"
             )
         require_finite(owner, gt=0, le=1, hiring_near_credit=hiring_near_credit)
         if tool_call_timeout_s <= max(job_board_budget_s, fetch_deadline_s):
@@ -735,8 +774,11 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         self.padding_penalty = float(padding_penalty)
         self.padding_penalty_cap = float(padding_penalty_cap)
         self.padding_penalty_rules = padding_rules
+        self.padding_penalty_by_rule = padding_by_rule
         self.repeat_penalty = float(repeat_penalty)
         self.repeat_penalty_cap = float(repeat_penalty_cap)
+        self.refetch_penalty = float(refetch_penalty)
+        self.refetch_penalty_cap = float(refetch_penalty_cap)
         # The live tools' disk cache, where v2 finds the board a live search_job_board call just read.
         self._board_cache = DiskCache(self.live_settings.cache_dir)
         self.provider_fetch = provider_fetch
@@ -1423,13 +1465,13 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
         breakdown: dict[str, Any],
         episode_grade: EpisodeGrade,
     ) -> EpisodeGrade:
-        """``episode_grade`` with the discovery term and the padding and repeat penalties the settings turn on for
-        ``rule``, each recorded in the episode's grade; unchanged when all are off."""
+        """``episode_grade`` with the discovery term and the padding, repeat and refetch penalties the settings turn on
+        for ``rule``, each recorded in the episode's grade; unchanged when all are off."""
         graded = trajectory.info[GRADE_KEY]
         shaping = dict(episode_grade.shaping)
         term = self.objective_term
         priced = term.price(episode_grade.objective) if term is not None else 0.0
-        reads_calls = self.discovery_weight or self.repeat_penalty
+        reads_calls = self.discovery_weight or self.repeat_penalty or self.refetch_penalty
         calls = episode_calls(trajectory.messages, (DROPPED_CALL_RESULT,)) if reads_calls else []
         if self.discovery_weight and rule in DISCOVERY_RULES and isinstance(predicted, dict):
             share = discovery_share(rule, gold, fetched_contents(calls), self._task_prompt(trajectory))
@@ -1438,17 +1480,33 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
                 found = (term.weight if term is not None else 0.0) * share
                 shaping[DISCOVERY_COMPONENT] = self.discovery_weight * (found - priced)
         reward = priced + sum(shaping.values())
-        if self.padding_penalty and rule in self.padding_penalty_rules and self._grades_evidence(rule):
+        padding_penalty = self.padding_penalty_by_rule.get(rule, self.padding_penalty)
+        if padding_penalty and rule in self.padding_penalty_rules and self._grades_evidence(rule):
             padded = int((breakdown.get("evidence") or {}).get("unsupported_extras") or 0)
             graded["padded_items"] = padded
-            cut = min(self.padding_penalty_cap, self.padding_penalty * padded, max(0.0, reward))
+            cut = min(self.padding_penalty_cap, padding_penalty * padded, max(0.0, reward))
             shaping[PADDING_PENALTY_COMPONENT] = -cut if cut else 0.0
             reward -= cut
+        repeats = repeated_calls(trajectory.messages, calls, self.keep_tool_results) if self.repeat_penalty else []
         if self.repeat_penalty:
-            repeats = len(repeated_calls(trajectory.messages, calls, self.keep_tool_results))
-            graded["repeats"] = repeats
-            cut = min(self.repeat_penalty_cap, self.repeat_penalty * repeats, max(0.0, reward))
+            graded["repeats"] = len(repeats)
+            cut = min(self.repeat_penalty_cap, self.repeat_penalty * len(repeats), max(0.0, reward))
             shaping[REPEAT_PENALTY_COMPONENT] = -cut if cut else 0.0
+            reward -= cut
+        if self.refetch_penalty:
+            fetched = fetched_contents(calls)
+            page_gold = None
+            if rule in DISCOVERY_RULES:
+                page_gold = discovered_gold(rule, gold, fetched, self._task_prompt(trajectory))
+            charged = {call.result_index for call in repeats}
+            refetches = [
+                call
+                for call in refetched_calls(calls, page_gold or [frozenset()] * len(fetched))
+                if call.result_index not in charged
+            ]
+            graded["refetches"] = len(refetches)
+            cut = min(self.refetch_penalty_cap, self.refetch_penalty * len(refetches), max(0.0, reward))
+            shaping[REFETCH_PENALTY_COMPONENT] = -cut if cut else 0.0
         if shaping == episode_grade.shaping:
             return episode_grade
         return EpisodeGrade(episode_grade.objective, shaping)
@@ -1491,6 +1549,7 @@ class GtmResearchEnvironment(AsyncNativeToolUseEnvironment):
             ("discovery", "episode/discovery_share"),
             ("padded_items", "episode/padded_items"),
             ("repeats", "episode/repeat_calls"),
+            ("refetches", "episode/refetch_calls"),
         ):
             if key in graded:
                 metrics[metric] = float(graded[key])

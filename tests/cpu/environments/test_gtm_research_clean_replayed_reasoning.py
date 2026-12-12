@@ -137,6 +137,7 @@ def test_it_needs_replayed_reasoning():
 # it to the launch.
 SETS_IT = {
     "gptoss-20b-gtm-research-lora-ep1-discovery-onebox.yaml",
+    "gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml",
     "gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml",
 }
 

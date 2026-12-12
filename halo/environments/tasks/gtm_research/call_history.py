@@ -1,5 +1,6 @@
-"""An episode's tool calls read back from its transcript: each call that ran with the result it got, and the calls that
-repeat an earlier call whose result the model still saw whole. Every function is pure over the messages."""
+"""An episode's tool calls read back from its transcript: each call that ran with the result it got, the calls that
+repeat an earlier call whose result the model still saw whole, and the page fetches that ask for a page already fetched
+and find no new gold item. Every function is pure over the messages."""
 
 import json
 import re
@@ -142,3 +143,25 @@ def repeated_calls(messages: Sequence[Message], calls: Sequence[EpisodeCall], ke
             continue
         repeats.append(call)
     return repeats
+
+
+def refetched_calls(calls: Sequence[EpisodeCall], page_gold: Sequence[frozenset[int]]) -> list[EpisodeCall]:
+    """The fetch_page calls whose :func:`call_key` (page, offset and query string) matches an earlier fetch_page call
+    whose result was not an error or empty, and whose page names no gold item that no earlier fetched page named.
+    ``page_gold`` holds, for each fetch_page call of ``calls`` in order, the gold items its page names; empty sets when
+    nothing is measured. Unlike :func:`repeated_calls`, it does not matter whether the earlier result is still in the
+    prompt. Raises ``ValueError`` when ``page_gold`` does not hold one entry per fetch_page call."""
+    fetches = [call for call in calls if call.name == FETCH_PAGE]
+    if len(page_gold) != len(fetches):
+        raise ValueError(f"page_gold holds {len(page_gold)} entries for {len(fetches)} fetch_page calls")
+    fetched: set[tuple[str, str, str]] = set()
+    found: set[int] = set()
+    refetches = []
+    for call, gold in zip(fetches, page_gold, strict=True):
+        key = call_key(call)
+        if key in fetched and gold <= found:
+            refetches.append(call)
+        if result_state(call.name, call.content) not in ("error", "empty"):
+            fetched.add(key)
+        found |= gold
+    return refetches

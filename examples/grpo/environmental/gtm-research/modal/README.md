@@ -142,6 +142,8 @@ bash run.sh ttfs_eval --resume-run <stage 2 run> --resume-checkpoint checkpoint-
 bash run.sh discovery --resume-run gtm-modal-mixed-1211-0044-0ea2 --resume-checkpoint checkpoint-45 --warm-start
 ```
 
+`discovery2` is `discovery` for 100 steps with stronger training terms (`gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml`): `repeat_penalty: 0.03` capped at 0.3, `refetch_penalty: 0.02` capped at 0.2, and `padding_penalty_by_rule: {open_stack: 0.05}` with `padding_penalty_cap: 0.3`. Same layout, caps, dataset, learning rate and saves as `discovery`, and `discovery_eval` scores its checkpoints the same way.
+
 `discovery_eval` is `mixed_eval` on the `discovery_v1` test split: `mixed_v1`'s 169 eval tasks, then 54 added `open_stack` and `mna_screen` tasks (`DISCOVERY_EVAL_TASKS` in `gtm_grpo_onebox.py`), 3 samples each in rounds of 171, with `clean_replayed_reasoning` and `fit_job_board_pages` on and none of the training-only terms. 669 episodes run in four rounds, so its wall cap is 200 min in a 210 min Modal timeout.
 
 ```bash
@@ -150,7 +152,7 @@ bash run.sh mixed_eval                                           # the base mode
 bash run.sh mixed_eval --resume-run <run> --resume-checkpoint checkpoint-N --warm-start
 ```
 
-`--env-set key=value` patches the recipe's `environment_kwargs` in the run's `config.yaml`, which `--extra` cannot do: the trainer CLI refuses dict fields. The container reads each value as YAML, so `true`, `0.5`, `[a, b]` and `{a: 0.1}` work. Give several as one comma-separated flag, since a comma inside brackets or braces stays in its value; `--print-plan` also takes the flag more than once. The launcher refuses a key that the gtm_research environment's constructors do not take, which it reads from their source, and refuses `progress_credit`, `discovery_weight`, `padding_penalty` and `repeat_penalty` on an eval-only kind, so an eval reports the plain score. `--print-plan` prints each patched key with the recipe's value, and the container logs the same. For example, `clean_replayed_reasoning`:
+`--env-set key=value` patches the recipe's `environment_kwargs` in the run's `config.yaml`, which `--extra` cannot do: the trainer CLI refuses dict fields. The container reads each value as YAML, so `true`, `0.5`, `[a, b]` and `{a: 0.1}` work. Give several as one comma-separated flag, since a comma inside brackets or braces stays in its value; `--print-plan` also takes the flag more than once. The launcher refuses a key that the gtm_research environment's constructors do not take, which it reads from their source, and refuses `progress_credit`, `discovery_weight`, `padding_penalty`, `padding_penalty_by_rule`, `repeat_penalty`, `refetch_penalty` and `refetch_penalty_cap` on an eval-only kind, so an eval reports the plain score. `--print-plan` prints each patched key with the recipe's value, and the container logs the same. For example, `clean_replayed_reasoning`:
 
 ```bash
 bash run.sh ttfs_eval --env-set clean_replayed_reasoning=true

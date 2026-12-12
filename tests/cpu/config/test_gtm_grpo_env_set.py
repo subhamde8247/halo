@@ -27,7 +27,8 @@ def plan(kind, env_set="", **resume):
 
 
 @pytest.mark.parametrize(
-    "kind", ["ttfs_eval", "main_eval", "ttfs", "main", "mixed", "mixed_eval", "discovery", "discovery_eval"]
+    "kind",
+    ["ttfs_eval", "main_eval", "ttfs", "main", "mixed", "mixed_eval", "discovery", "discovery2", "discovery_eval"],
 )
 def test_a_plan_without_the_flag_is_unchanged(kind):
     assert set(plan(kind)) == PLAN_KEYS
@@ -74,8 +75,15 @@ def test_a_warm_start_eval_takes_it():
         *(
             (kind, f"{key}=0.1", "plain score")
             for kind in sorted(box.EVAL_ONLY_KINDS)
-            for key in ("discovery_weight", "padding_penalty", "repeat_penalty")
+            for key in (
+                "discovery_weight",
+                "padding_penalty",
+                "repeat_penalty",
+                "refetch_penalty",
+                "refetch_penalty_cap",
+            )
         ),
+        *((kind, "padding_penalty_by_rule={open_stack: 0.05}", "plain score") for kind in sorted(box.EVAL_ONLY_KINDS)),
     ],
 )
 def test_refused(kind, text, message):
@@ -90,12 +98,18 @@ def test_progress_credit_is_taken_on_a_training_kind():
 
 
 def test_the_training_terms_are_taken_on_a_training_kind():
-    text = "discovery_weight=0.3, padding_penalty=0.02, padding_penalty_cap=0.2, repeat_penalty=0.02"
+    text = (
+        "discovery_weight=0.3, padding_penalty=0.02, padding_penalty_cap=0.2, repeat_penalty=0.02, "
+        "padding_penalty_by_rule={open_stack: 0.05}, refetch_penalty=0.02, refetch_penalty_cap=0.2"
+    )
     assert plan("mixed", text)["env_set"] == {
         "discovery_weight": "0.3",
         "padding_penalty": "0.02",
         "padding_penalty_cap": "0.2",
         "repeat_penalty": "0.02",
+        "padding_penalty_by_rule": "{open_stack: 0.05}",
+        "refetch_penalty": "0.02",
+        "refetch_penalty_cap": "0.2",
     }
 
 
@@ -210,3 +224,45 @@ def test_the_discovery_eval_rounds_hold_whole_task_groups():
     assert samples == 3 and per_round % samples == 0
     rounds = -(-box.DISCOVERY_EVAL_TASKS * samples // per_round)
     assert rounds == 4 and box.DEFAULT_CAPS["discovery_eval"] >= box.DEFAULT_CAPS["mixed_eval"] * rounds / 3
+
+
+DISCOVERY2_TERMS = {
+    "repeat_penalty": 0.03,
+    "repeat_penalty_cap": 0.3,
+    "refetch_penalty": 0.02,
+    "refetch_penalty_cap": 0.2,
+    "padding_penalty_by_rule": {"open_stack": 0.05},
+    "padding_penalty_cap": 0.3,
+}
+
+
+def test_the_discovery2_kind_is_discoverys_launch_scored_by_discovery_eval():
+    assert box.KIND_RECIPES["discovery2"] == box.DISCOVERY2_RECIPE and "discovery2" not in box.EVAL_ONLY_KINDS
+    assert box.SCORED_BY_KIND["discovery2"] == "discovery_eval"
+    for table in (box.KIND_GPUS, box.DEFAULT_CAPS, box.KIND_TIMEOUT_MIN, box.FULL_COVERAGE_TASKS):
+        assert table["discovery2"] == table["discovery"]
+    assert "discovery2" in box.KINDS and "discovery2" not in box.KIND_CPUS
+    found = plan("discovery2", resume_run=MIXED_RUN, resume_checkpoint="checkpoint-45", warm_start=True)
+    assert found["resume"] == {"run": MIXED_RUN, "checkpoint": "checkpoint-45", "mode": "warm"}
+    assert box.episodes_per_step(found, 4) == (64, 8)
+    assert box.recipe_int(found["recipe"], found["overrides"], "max_steps", 0) == 100
+    assert box.recipe_int(found["recipe"], found["overrides"], "save_steps", 0) == 5
+    # discovery_eval warm-starts from a discovery2 run's checkpoint as from any run's.
+    scored = plan("discovery_eval", resume_run="gtm-modal-discovery2-run", resume_checkpoint="checkpoint-50",
+                  warm_start=True)  # fmt: skip
+    assert scored["resume"] == {"run": "gtm-modal-discovery2-run", "checkpoint": "checkpoint-50", "mode": "warm"}
+    assert scored["recipe"] == box.DISCOVERY_EVAL_RECIPE
+
+
+def test_the_discovery2_recipe_is_the_discovery_recipe_plus_the_named_terms():
+    base = yaml.safe_load((REPO_ROOT / box.DISCOVERY_RECIPE).read_text(encoding="utf-8"))
+    found = yaml.safe_load((REPO_ROOT / box.DISCOVERY2_RECIPE).read_text(encoding="utf-8"))
+    assert found["max_steps"] == 100 and base["max_steps"] == 150
+    assert found["output_dir"] == base["output_dir"].replace("-discovery-", "-discovery2-")
+    top = {"max_steps", "output_dir", "environment_kwargs"}
+    assert {k: v for k, v in found.items() if k not in top} == {k: v for k, v in base.items() if k not in top}
+    kwargs, base_kwargs = found["environment_kwargs"], base["environment_kwargs"]
+    assert {key: kwargs[key] for key in DISCOVERY2_TERMS} == DISCOVERY2_TERMS
+    assert {k: v for k, v in kwargs.items() if k not in DISCOVERY2_TERMS} == {
+        k: v for k, v in base_kwargs.items() if k not in DISCOVERY2_TERMS
+    }

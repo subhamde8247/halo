@@ -21,6 +21,7 @@ trainer on the rest, weight sync over NCCL on localhost.
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=290 modal run gtm_grpo_onebox.py::mixed     # mixed_v1, 50 steps, 30 turns
     GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=160 modal run gtm_grpo_onebox.py::mixed_eval  # mixed_v1 eval x 3
     GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=790 modal run gtm_grpo_onebox.py::discovery  # discovery_v1, 150 steps
+    GTM_MODAL_GPUS=B300:5 GTM_MODAL_TIMEOUT_MIN=790 modal run gtm_grpo_onebox.py::discovery2  # discovery_v1, 100 steps
     GTM_MODAL_GPUS=B300:2 GTM_MODAL_TIMEOUT_MIN=210 modal run gtm_grpo_onebox.py::discovery_eval  # discovery_v1 eval x 3
     modal run gtm_grpo_onebox.py::ttfs_eval --env-set clean_replayed_reasoning=true  # recipe env kwargs, patched
 
@@ -161,6 +162,7 @@ TTFS_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-l
 MIXED_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml"
 MIXED_EVAL_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-mixed-eval-onebox.yaml"
 DISCOVERY_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-discovery-onebox.yaml"
+DISCOVERY2_RECIPE = "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml"
 DISCOVERY_EVAL_RECIPE = (
     "examples/grpo/environmental/gptoss/vllm/gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml"
 )
@@ -181,6 +183,7 @@ KIND_RECIPES = {
     "mixed": MIXED_RECIPE,
     "mixed_eval": MIXED_EVAL_RECIPE,
     "discovery": DISCOVERY_RECIPE,
+    "discovery2": DISCOVERY2_RECIPE,
     "discovery_eval": DISCOVERY_EVAL_RECIPE,
 }
 # Kinds whose recipe runs the step-0 eval and no training step, so a checkpoint reaches them only as a warm start.
@@ -189,14 +192,16 @@ EVAL_ONLY_KINDS = {"ttfs_eval", "main_eval", "mixed_eval", "discovery_eval"}
 # so no actor asks the Hub for the repo's newest commit on its first job-board call.
 LOCAL_FROZEN_BOARDS_KINDS = {"ttfs_eval", "main_eval", "mixed_eval", "discovery_eval"}
 # Training kinds whose recipe runs no eval, and the eval-only kind that scores their checkpoints as a warm start.
-SCORED_BY_KIND = {"ttfs": "ttfs_eval", "mixed": "mixed_eval", "discovery": "discovery_eval"}
+SCORED_BY_KIND = {
+    "ttfs": "ttfs_eval", "mixed": "mixed_eval", "discovery": "discovery_eval", "discovery2": "discovery_eval",
+}  # fmt: skip
 # Kinds whose every step must roll out every task of the dataset, by task count. TRL's RepeatSampler keeps only whole
 # chunks of per_device_train_batch_size x gradient_accumulation_steps x ranks / num_generations rows per pass, so the
 # chunk has to be the whole dataset. overfit1h's dataset is one task in 8 rows, so it counts as 8. main's, ttfs's and
 # mixed's chunk is one 8-task round of their step-by-step schedules.
 FULL_COVERAGE_TASKS = {
     "overfit8": 8, "overfit8h": 8, "overfit8e": 8, "overfit1h": 8, "overfit8m": 8, "main": 8, "ttfs": 8, "mixed": 8,
-    "discovery": 8,
+    "discovery": 8, "discovery2": 8,
 }  # fmt: skip
 HTTP_PORT = 8000
 GROUP_PORT = 51216
@@ -226,7 +231,10 @@ ENV_KWARG_CLASSES = (
 # Constructor parameters the environment fills itself, never from a recipe.
 ENV_KWARG_INTERNAL = {"self", "tool_registry"}
 # These pay training shaping beside the score, so an eval-only kind with one would no longer report the plain score.
-EVAL_REFUSED_ENV_KEYS = {"progress_credit", "discovery_weight", "padding_penalty", "repeat_penalty"}
+EVAL_REFUSED_ENV_KEYS = {
+    "progress_credit", "discovery_weight", "padding_penalty", "padding_penalty_by_rule", "repeat_penalty",
+    "refetch_penalty", "refetch_penalty_cap",
+}  # fmt: skip
 ENV_SET_ITEM = re.compile(r"([a-z_][a-z0-9_]*)=(.+)")
 # A save publishes trainer_state.json last, so a step directory without it is a save that never finished.
 TRAINER_STATE_FILE = "trainer_state.json"
@@ -951,7 +959,7 @@ def prefetch(recipe_text: str) -> None:
 
 KINDS = (
     "check", "tests", "init", "smoke", "overfit", "overfit8", "overfit8h", "overfit8e", "overfit1h", "overfit8m", "main",
-    "ttfs_eval", "main_eval", "ttfs", "mixed", "mixed_eval", "discovery", "discovery_eval",
+    "ttfs_eval", "main_eval", "ttfs", "mixed", "mixed_eval", "discovery", "discovery2", "discovery_eval",
 )  # fmt: skip
 
 
@@ -1557,6 +1565,22 @@ def discovery(
 
 
 @app.local_entrypoint()
+def discovery2(
+    wall_cap_min: int = 780, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
+    resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
+) -> None:  # fmt: skip
+    """discovery's run for 100 steps with the stronger training terms: larger repeat penalty, the refetch penalty and
+    a larger padding penalty on open_stack. discovery_eval scores its checkpoints. Same layout and caps as discovery
+    (run.sh discovery2 sets GTM_MODAL_GPUS=B300:5 and GTM_MODAL_TIMEOUT_MIN=790 unless the shell does)."""
+    launch(
+        build_plan(
+            "discovery2", wall_cap_min, max_model_len, "", extra, resume_run, resume_checkpoint, warm_start, env_set
+        ),
+        skip_prefetch,
+    )
+
+
+@app.local_entrypoint()
 def discovery_eval(
     wall_cap_min: int = 200, max_model_len: int = DEFAULT_MAX_MODEL_LEN, extra: str = "", skip_prefetch: bool = False,
     resume_run: str = "", resume_checkpoint: str = "", warm_start: bool = False, env_set: str = "",
@@ -1585,7 +1609,7 @@ def discovery_eval(
 DEFAULT_CAPS = {
     "check": 30, "tests": TESTS_TIMEOUT_MIN, "init": 25, "smoke": 120, "overfit": 240, "overfit8": 105, "overfit8h": 105, "overfit8e": 105,
     "overfit1h": 40, "overfit8m": 90, "main": 600, "ttfs_eval": 90, "main_eval": 120, "ttfs": 100, "mixed": 280,
-    "mixed_eval": 150, "discovery": 780, "discovery_eval": 200,
+    "mixed_eval": 150, "discovery": 780, "discovery2": 780, "discovery_eval": 200,
 }  # fmt: skip
 # The GPUs and Modal timeout run.sh gives a kind when the shell sets no GTM_MODAL_GPUS or GTM_MODAL_TIMEOUT_MIN;
 # --print-plan uses them the same way.
@@ -1603,6 +1627,7 @@ KIND_GPUS = {
     "mixed": "B300:5",
     "mixed_eval": "B300:2",
     "discovery": "B300:5",
+    "discovery2": "B300:5",
     "discovery_eval": "B300:2",
 }
 # The CPU cores run.sh gives a kind when the shell sets no GTM_MODAL_CPUS; the other kinds keep the default 16.
@@ -1621,6 +1646,7 @@ KIND_TIMEOUT_MIN = {
     "mixed": 290,
     "mixed_eval": 160,
     "discovery": 790,
+    "discovery2": 790,
     "discovery_eval": 210,
 }
 

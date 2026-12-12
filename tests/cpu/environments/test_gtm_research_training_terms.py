@@ -1,7 +1,9 @@
 """The training-only reward terms: discovery_weight blends the share of gold items the episode's fetched pages name
-into the reward, padding_penalty charges listed items the evidence grade counts as unbacked extras, and repeat_penalty
-charges a tool call identical to an earlier one whose good result the model still saw whole. All default to off, where
-the reward and its components are what they were before the terms existed. Companies, URLs and pages are made up."""
+into the reward, padding_penalty (per rule with padding_penalty_by_rule) charges listed items the evidence grade counts
+as unbacked extras, repeat_penalty charges a tool call identical to an earlier one whose good result the model still saw
+whole, and refetch_penalty charges a fetch of a page already fetched that finds no new gold item. All default to off,
+where the reward and its components are what they were before the terms existed. Companies, URLs and pages are made
+up."""
 
 import json
 
@@ -9,31 +11,36 @@ import pytest
 import yaml
 
 from halo.environments.episodes.messages import Message
-from halo.environments.tasks.gtm_research.call_history import episode_calls, repeated_calls
+from halo.environments.tasks.gtm_research.call_history import episode_calls, refetched_calls, repeated_calls
 from halo.environments.tasks.gtm_research.environment import (
     DISCOVERY_COMPONENT,
     DROPPED_CALL_RESULT,
     EVIDENCE_KEY,
     GRADE_KEY,
     PADDING_PENALTY_COMPONENT,
+    REFETCH_PENALTY_COMPONENT,
     REPEAT_PENALTY_COMPONENT,
     GtmResearchEnvironment,
 )
-from halo.environments.tasks.gtm_research.grading import EpisodeEvidence, discovery_share, grade
+from halo.environments.tasks.gtm_research.grading import EpisodeEvidence, discovered_gold, discovery_share, grade
 from tests.common.repo import REPO_ROOT
 
 SNAPSHOT = str(REPO_ROOT / "tests/common/gtm_research_snapshot")
 DISCOVERY = f"reward/{DISCOVERY_COMPONENT}"
 PADDING = f"reward/{PADDING_PENALTY_COMPONENT}"
 REPEAT = f"reward/{REPEAT_PENALTY_COMPONENT}"
-NEW_KEYS = ("discovery", "padded_items", "repeats")
+REFETCH = f"reward/{REFETCH_PENALTY_COMPONENT}"
+NEW_KEYS = ("discovery", "padded_items", "repeats", "refetches")
 SETTINGS = {"evidence_credit": "on", "amount_near_company": ["funding_screen"]}
 OFF = {
     "discovery_weight": 0.0,
     "padding_penalty": 0.0,
     "padding_penalty_cap": 0.2,
+    "padding_penalty_by_rule": {},
     "repeat_penalty": 0.0,
     "repeat_penalty_cap": 0.1,
+    "refetch_penalty": 0.0,
+    "refetch_penalty_cap": 0.0,
 }
 
 PROMPT = "Which German companies announced a Series B round of at least $10 million in May 2026?"
@@ -132,9 +139,10 @@ def test_defaults_leave_the_reward_and_its_components_unchanged(reply):
     assert zeros.info["reward_components"] == default.info["reward_components"]
     for trajectory in (default, zeros):
         assert not set(NEW_KEYS) & set(trajectory.info[GRADE_KEY])
-        assert {DISCOVERY, PADDING, REPEAT}.isdisjoint(trajectory.info["reward_components"])
+        assert {DISCOVERY, PADDING, REPEAT, REFETCH}.isdisjoint(trajectory.info["reward_components"])
     metrics = env().rollout_metrics(default)
-    assert not {"episode/discovery_share", "episode/padded_items", "episode/repeat_calls"} & set(metrics)
+    assert not {"episode/discovery_share", "episode/padded_items", "episode/repeat_calls",
+                "episode/refetch_calls"} & set(metrics)  # fmt: skip
 
 
 def test_discovery_blends_the_share_into_the_reward():
@@ -373,6 +381,17 @@ def test_calls_in_the_same_turn_and_calls_that_never_ran_do_not_count():
         ({"repeat_penalty_cap": 2.0}, "repeat_penalty_cap"),
         ({"padding_penalty_rules": ["hiring_rank_tied"]}, "padding_penalty_rules takes only"),
         ({"padding_penalty_rules": "funding_screen"}, "a list of rules"),
+        ({"padding_penalty_by_rule": {"hiring_rank_tied": 0.05}}, "padding_penalty_by_rule takes only"),
+        ({"padding_penalty_by_rule": ["open_stack"]}, "must map rules to penalties"),
+        ({"padding_penalty_by_rule": {"open_stack": -0.05}}, "finite number >= 0"),
+        ({"padding_penalty_by_rule": {"open_stack": float("inf")}}, "finite number >= 0"),
+        (
+            {"padding_penalty_by_rule": {"team_tech": 0.05}, "padding_penalty_rules": ["open_stack"]},
+            "padding_penalty_rules leaves out",
+        ),
+        ({"refetch_penalty": -0.01, "refetch_penalty_cap": 0.1}, "refetch_penalty"),
+        ({"refetch_penalty": 0.02, "refetch_penalty_cap": 1.5}, "refetch_penalty_cap"),
+        ({"refetch_penalty": 0.02}, "refetch_penalty_cap 0"),
     ],
 )
 def test_bad_settings_are_refused(kwargs, match):
@@ -383,9 +402,162 @@ def test_bad_settings_are_refused(kwargs, match):
 def test_padding_needs_evidence_credit():
     with pytest.raises(ValueError, match="needs evidence_credit: on"):
         GtmResearchEnvironment(snapshot_dir=SNAPSHOT, padding_penalty=0.05)
+    with pytest.raises(ValueError, match="needs evidence_credit: on"):
+        GtmResearchEnvironment(snapshot_dir=SNAPSHOT, padding_penalty_by_rule={"open_stack": 0.05})
     assert (
         GtmResearchEnvironment(snapshot_dir=SNAPSHOT, discovery_weight=0.3, repeat_penalty=0.02).repeat_penalty == 0.02
     )
+
+
+STACK_EXTRAS = {"technologies": [{"name": "Talend"}, {"name": "Fivetran"}]}
+STACK_PAGE_URL = "https://news.example/vexa-etl"
+FETCH_STACK = ("fetch_page", {"url": STACK_PAGE_URL}, page("Vexa Bank runs IICS pipelines." + FILLER, STACK_PAGE_URL))
+
+
+def test_padding_penalty_by_rule_overrides_the_flat_penalty_for_its_rules():
+    environment = env(discovery_weight=0.5, padding_penalty=0.02, padding_penalty_by_rule={"open_stack": 0.05})
+    stack = episode(environment, STACK_EXTRAS, [turn(FETCH_STACK)], STACK_GOLD, "open_stack", STACK_PROMPT)
+    # Two unbacked extras at 0.05 on open_stack, after a discovery share of 0.5 at score 0.
+    assert stack.info[GRADE_KEY]["score"] == 0.0 and stack.info[GRADE_KEY]["padded_items"] == 2
+    assert stack.info["reward_components"][PADDING] == pytest.approx(-0.10)
+    assert stack.total_reward == pytest.approx(0.25 - 0.10)
+    # funding_screen keeps the flat 0.02 for each of its three unbacked extras.
+    funding = episode(environment, PADDED, [turn(FETCH_ROUNDUP)])
+    assert funding.info["reward_components"][PADDING] == pytest.approx(-0.06)
+
+
+def test_padding_penalty_by_rule_alone_charges_only_its_rules():
+    environment = env(discovery_weight=0.5, padding_penalty_by_rule={"open_stack": 0.05})
+    stack = episode(environment, STACK_EXTRAS, [turn(FETCH_STACK)], STACK_GOLD, "open_stack", STACK_PROMPT)
+    assert stack.info["reward_components"][PADDING] == pytest.approx(-0.10)
+    funding = episode(environment, PADDED, [turn(FETCH_ROUNDUP)])
+    assert "padded_items" not in funding.info[GRADE_KEY] and PADDING not in funding.info["reward_components"]
+    # The cap applies to the per-rule penalty as to the flat one.
+    capped = env(discovery_weight=0.5, padding_penalty_by_rule={"open_stack": 0.2}, padding_penalty_cap=0.15)
+    stack = episode(capped, STACK_EXTRAS, [turn(FETCH_STACK)], STACK_GOLD, "open_stack", STACK_PROMPT)
+    assert stack.info["reward_components"][PADDING] == pytest.approx(-0.15)
+
+
+def refetches(turns, page_gold=None):
+    calls = episode_calls(transcript(turns))
+    fetches = sum(c.name == "fetch_page" for c in calls)
+    return len(refetched_calls(calls, page_gold if page_gold is not None else [frozenset()] * fetches))
+
+
+def test_a_refetch_is_the_same_page_offset_and_query_after_a_good_result():
+    assert refetches([turn(FETCH_ROUNDUP), turn(FETCH_ROUNDUP)]) == 1
+    # Far apart, after the first result became a stub, it still counts.
+    assert refetches([turn(FETCH_ROUNDUP), other(1), other(2), other(3), turn(FETCH_ROUNDUP)]) == 1
+    # Twice in one turn counts too.
+    assert refetches([turn(FETCH_ROUNDUP, FETCH_ROUNDUP)]) == 1
+    www = ("fetch_page", {"url": "https://www.news.example/may/"}, page(ROUNDUP))
+    assert refetches([turn(FETCH_ROUNDUP), turn(www)]) == 1
+
+
+def test_another_offset_or_query_string_is_not_a_refetch():
+    later = ("fetch_page", {"url": ROUNDUP_URL, "offset": 6000}, page(ROUNDUP))
+    assert refetches([turn(FETCH_ROUNDUP), turn(later)]) == 0
+    assert refetches([turn(FETCH_ROUNDUP), turn(later), turn(later)]) == 1
+    first = ("fetch_page", {"url": "https://boards.example/jobs?gh_jid=1"}, page(ROUNDUP))
+    second = ("fetch_page", {"url": "https://boards.example/jobs?gh_jid=2"}, page(ROUNDUP))
+    assert refetches([turn(first), turn(second)]) == 0
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        ("fetch_page", {"url": ROUNDUP_URL}, ERROR),
+        ("fetch_page", {"url": ROUNDUP_URL}, page("Short.")),
+        ("fetch_page", {"url": ROUNDUP_URL}, json.dumps({"error": "timed out", "error_class": "timeout"})),
+    ],
+)
+def test_a_fetch_after_an_error_or_empty_result_is_not_a_refetch(earlier):
+    assert refetches([turn(earlier), turn(FETCH_ROUNDUP)]) == 0
+    assert refetches([turn(earlier), turn(earlier)]) == 0
+
+
+def test_a_refetch_that_finds_a_new_gold_item_is_not_charged():
+    # The same URL's first result named only Alder; the second names Birch as well.
+    alder = ("fetch_page", {"url": ROUNDUP_URL}, page("Alder Robotics raised $32 million." + FILLER))
+    turns = [turn(alder), turn(FETCH_ROUNDUP)]
+    gold = discovered_gold("funding_screen", GOLD, [(ROUNDUP_URL, alder[2]), (ROUNDUP_URL, FETCH_ROUNDUP[2])])
+    assert gold == [frozenset({0}), frozenset({0, 1})]
+    assert refetches(turns, gold) == 0
+    # Asked again once more, it finds nothing new.
+    assert refetches([*turns, turn(FETCH_ROUNDUP)], [*gold, frozenset({0, 1})]) == 1
+    with pytest.raises(ValueError, match="2 fetch_page calls"):
+        refetches(turns, [frozenset()])
+
+
+def test_discovered_gold_is_per_page_and_its_union_is_the_share():
+    pages = [(f"https://site.example/{i}", page(t)) for i, t in enumerate(
+        ["Acme Holdings agreed to buy dyflex.com.au.", "Numo was sold.", "acmeholdings.com buys Numo."]
+    )]  # fmt: skip
+    pages.append(("https://site.example/err", ERROR))
+    assert discovered_gold("mna_screen", MNA_GOLD, pages, MNA_PROMPT) == [
+        frozenset({0}), frozenset(), frozenset({1}), frozenset()
+    ]  # fmt: skip
+    assert discovery_share("mna_screen", MNA_GOLD, pages, MNA_PROMPT) == 1.0
+    assert discovered_gold("open_stack", STACK_GOLD, pages, "Which ETL tools?") is None
+    assert discovered_gold("open_stack", {"yes": []}, pages, STACK_PROMPT) is None
+
+
+def test_refetch_penalty_arithmetic_metrics_and_floor():
+    environment = env(refetch_penalty=0.02, refetch_penalty_cap=0.2)
+    turns = [turn(FETCH_ROUNDUP), turn(SEARCH_ROUNDUP), turn(FETCH_ROUNDUP)]
+    one = episode(environment, ALDER_ONLY, turns)
+    score = plain_score(ALDER_ONLY, turns)
+    assert one.info[GRADE_KEY]["refetches"] == 1
+    assert one.info["reward_components"][REFETCH] == pytest.approx(-0.02)
+    assert one.total_reward == pytest.approx(score - 0.02)
+    metrics = environment.rollout_metrics(one)
+    assert metrics["episode/refetch_calls"] == 1.0 and metrics[REFETCH] == pytest.approx(-0.02)
+    assert metrics["outcome/score"] == score
+    floored = episode(environment, {"companies": []}, turns)
+    assert floored.info[GRADE_KEY]["refetches"] == 1 and floored.total_reward == 0.0
+
+
+def test_refetch_penalty_is_capped():
+    many = [turn(FETCH_ROUNDUP)] * 6
+    capped = episode(env(refetch_penalty=0.05, refetch_penalty_cap=0.1), ALDER_ONLY, many)
+    assert capped.info[GRADE_KEY]["refetches"] == 5
+    assert capped.total_reward == pytest.approx(plain_score(ALDER_ONLY, many) - 0.1)
+
+
+def test_a_call_repeat_penalty_charges_is_not_charged_again():
+    turns = [turn(FETCH_ROUNDUP), turn(FETCH_ROUNDUP)]
+    both = episode(env(repeat_penalty=0.03, refetch_penalty=0.02, refetch_penalty_cap=0.2), ALDER_ONLY, turns)
+    assert both.info[GRADE_KEY]["repeats"] == 1 and both.info[GRADE_KEY]["refetches"] == 0
+    assert both.info["reward_components"][REFETCH] == 0.0
+    assert both.total_reward == pytest.approx(plain_score(ALDER_ONLY, turns) - 0.03)
+    # Once the first result is a stub, repeat_penalty lets the call go and refetch_penalty charges it.
+    stubbed = [turn(FETCH_ROUNDUP), other(1), other(2), turn(FETCH_ROUNDUP)]
+    environment = GtmResearchEnvironment(snapshot_dir=SNAPSHOT, max_turns=40, keep_tool_results=2, repeat_penalty=0.03,
+                                         refetch_penalty=0.02, refetch_penalty_cap=0.2, **SETTINGS)  # fmt: skip
+    late = episode(environment, ALDER_ONLY, stubbed)
+    assert late.info[GRADE_KEY]["repeats"] == 0 and late.info[GRADE_KEY]["refetches"] == 1
+    assert late.total_reward == pytest.approx(plain_score(ALDER_ONLY, stubbed) - 0.02)
+    # Without repeat_penalty the refetch is charged.
+    alone = episode(env(refetch_penalty=0.02, refetch_penalty_cap=0.2), ALDER_ONLY, turns)
+    assert alone.info[GRADE_KEY]["refetches"] == 1 and "repeats" not in alone.info[GRADE_KEY]
+
+
+def test_refetch_penalty_takes_what_the_other_penalties_left():
+    # Discovery 0.5 at score 0, padding 3 x 0.1 capped at 0.2, then two refetches at 0.2 each floor at 0.
+    environment = env(discovery_weight=0.5, padding_penalty=0.1, refetch_penalty=0.2, refetch_penalty_cap=1.0)
+    trajectory = episode(environment, PADDED, [turn(FETCH_ROUNDUP)] * 3)
+    assert trajectory.info[GRADE_KEY]["refetches"] == 2
+    assert trajectory.info["reward_components"][PADDING] == pytest.approx(-0.2)
+    assert trajectory.info["reward_components"][REFETCH] == pytest.approx(-0.3)
+    assert trajectory.total_reward == pytest.approx(0.0)
+
+
+def test_refetch_penalty_charges_rules_outside_discovery():
+    team_gold = {"company": "Juniper Labs", "tech": "Snowflake", "yes": [{"name": "Payments Risk"}], "grey": []}
+    team = episode(env(refetch_penalty=0.02, refetch_penalty_cap=0.2, progress_credit={"team_tech_norm": 0.5}),
+                   {"teams": []}, [turn(FETCH_ROUNDUP), turn(FETCH_ROUNDUP)], team_gold, "team_tech_norm",
+                   "Which teams inside Juniper Labs use Snowflake?")  # fmt: skip
+    assert team.info[GRADE_KEY]["refetches"] == 1
 
 
 RECIPES = REPO_ROOT / "examples/grpo/environmental/gptoss/vllm"
@@ -396,7 +568,10 @@ RECIPES = REPO_ROOT / "examples/grpo/environmental/gptoss/vllm"
 )
 def test_no_eval_recipe_turns_a_training_term_on(recipe):
     kwargs = yaml.safe_load((RECIPES / recipe).read_text())["environment_kwargs"]
-    assert not {"discovery_weight", "padding_penalty", "repeat_penalty"} & set(kwargs)
+    assert not {
+        "discovery_weight", "padding_penalty", "padding_penalty_by_rule", "repeat_penalty", "refetch_penalty",
+        "refetch_penalty_cap",
+    } & set(kwargs)  # fmt: skip
 
 
 if __name__ == "__main__":

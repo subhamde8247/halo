@@ -3526,6 +3526,43 @@ def _names_round(text: str, entity: Any) -> bool:
     return _mentions(folded, forms) and _amount_near(folded, amount, forms)
 
 
+def _discovery_items(rule: str, gold: Any) -> list[Any]:
+    """The gold items ``rule`` lists. Raises ``ValueError`` for a rule outside :data:`DISCOVERY_RULES` or a gold whose
+    item list is missing."""
+    if rule not in DISCOVERY_RULES:
+        raise ValueError(f"discovery_share measures only {', '.join(DISCOVERY_RULES)}, got {rule!r}")
+    if isinstance(gold, str):
+        gold = json.loads(gold)
+    items = gold.get(DISCOVERY_RULES[rule]) if isinstance(gold, dict) else None
+    if not isinstance(items, list):
+        raise ValueError(f"{rule} gold needs a {DISCOVERY_RULES[rule]!r} list")
+    return items
+
+
+def discovered_gold(
+    rule: str, gold: Any, fetched: Iterable[tuple[str, Any]], prompt: str | None = None
+) -> list[frozenset[int]] | None:
+    """For each entry of ``fetched`` in order, the indices of the gold items its page names under
+    :func:`discovery_share`'s rule (empty for an error or a page with no text); ``None`` where discovery_share is
+    ``None``. Raises as discovery_share does."""
+    items = _discovery_items(rule, gold)
+    if not items:
+        return None
+    texts = [(str(url or ""), fetched_page_text(c)) for url, c in fetched]
+    if rule == "funding_screen":
+        return [frozenset(i for i, item in enumerate(items) if t and _names_round(t, item)) for _, t in texts]
+    task = _EvidenceTask(_Shown({}, {}, []), prompt)
+    company = task.company_patterns()
+    if not company:
+        return None
+    forms = [_patterns(_product_forms(item)) for item in items]
+    found = []
+    for url, t in texts:
+        page = [(shown_url_key(url), _fold_text(_URL_IN_TEXT.sub(" ", t)))] if t else []
+        found.append(frozenset(i for i, f in enumerate(forms) if _backing(task.shown, page, f, [], company)))
+    return found
+
+
 def discovery_share(
     rule: str, gold: Any, fetched: Iterable[tuple[str, Any]], prompt: str | None = None
 ) -> float | None:
@@ -3538,25 +3575,10 @@ def discovery_share(
     acquirer, or the company whose stack it is), as :func:`_backing` backs an item, so an integration page and another
     host's documentation page never count. Raises ``ValueError`` for a rule outside :data:`DISCOVERY_RULES` or a gold
     whose item list is missing."""
-    if rule not in DISCOVERY_RULES:
-        raise ValueError(f"discovery_share measures only {', '.join(DISCOVERY_RULES)}, got {rule!r}")
-    if isinstance(gold, str):
-        gold = json.loads(gold)
-    items = gold.get(DISCOVERY_RULES[rule]) if isinstance(gold, dict) else None
-    if not isinstance(items, list):
-        raise ValueError(f"{rule} gold needs a {DISCOVERY_RULES[rule]!r} list")
-    if not items:
+    pages = discovered_gold(rule, gold, fetched, prompt)
+    if pages is None:
         return None
-    pages = [(url, t) for url, t in ((str(url or ""), fetched_page_text(c)) for url, c in fetched) if t]
-    if rule == "funding_screen":
-        return sum(any(_names_round(t, item) for _, t in pages) for item in items) / len(items)
-    task = _EvidenceTask(_Shown({}, {}, []), prompt)
-    company = task.company_patterns()
-    if not company:
-        return None
-    shown = [(shown_url_key(url), _fold_text(_URL_IN_TEXT.sub(" ", t))) for url, t in pages]
-    found = sum(_backing(task.shown, shown, _patterns(_product_forms(item)), [], company) for item in items)
-    return found / len(items)
+    return len(frozenset().union(*pages)) / len(_discovery_items(rule, gold))
 
 
 def check_padding_rules(rules: Iterable[str]) -> frozenset[str]:
@@ -3569,6 +3591,26 @@ def check_padding_rules(rules: Iterable[str]) -> frozenset[str]:
         raise ValueError(
             f"padding_penalty_rules takes only {', '.join(PADDING_RULES)}, got {', '.join(map(repr, unknown))}"
         )
+    return out
+
+
+def check_padding_penalty_by_rule(penalties: Any) -> dict[str, float]:
+    """``penalties``, a mapping of rules in :data:`PADDING_RULES` to a finite per-item penalty >= 0, as a dict of
+    floats. Raises ``ValueError`` for anything else."""
+    if not isinstance(penalties, Mapping):
+        raise ValueError(f"padding_penalty_by_rule must map rules to penalties, got {penalties!r}")
+    unknown = sorted(str(rule) for rule in penalties if rule not in PADDING_RULES)
+    if unknown:
+        raise ValueError(
+            f"padding_penalty_by_rule takes only {', '.join(PADDING_RULES)}, got {', '.join(map(repr, unknown))}"
+        )
+    out = {}
+    for rule, penalty in penalties.items():
+        if isinstance(penalty, bool) or not isinstance(penalty, (int, float)) or not 0 <= penalty < math.inf:
+            raise ValueError(
+                f"padding_penalty_by_rule penalty for {rule} must be a finite number >= 0, got {penalty!r}"
+            )
+        out[rule] = float(penalty)
     return out
 
 

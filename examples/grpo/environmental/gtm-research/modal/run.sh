@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Launches one gtm_grpo_onebox.py entrypoint on Modal after scanning the files it uploads for secrets, the way
 # hf_jobs/common.sh scans its stage: gtm_bench's publish scan over a copy of the staged checkout.
-#   bash run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery_eval> [entrypoint flags...]
+#   bash run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [entrypoint flags...]
 # GTM_BENCH is the gtm_bench checkout (default ../../../../../../halo-gtm); its .venv-modal holds the Modal client.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 GTM_BENCH="${GTM_BENCH:-$(cd "$here/../../../../../../halo-gtm" && pwd)}"
 PY="$GTM_BENCH/.venv-modal/bin/python"
-kind="${1:?usage: run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery_eval> [flags]}"
+kind="${1:?usage: run.sh <check|tests|init|smoke|overfit|overfit8|overfit8h|overfit8e|overfit1h|overfit8m|main|ttfs_eval|main_eval|ttfs|mixed|mixed_eval|discovery|discovery2|discovery_eval> [flags]}"
 shift
 stage="$(mktemp -d "${TMPDIR:-/tmp}/gtm-modal-stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -102,8 +102,8 @@ if [ "$kind" = mixed_eval ]; then
   export GTM_MODAL_CPUS="${GTM_MODAL_CPUS:-64}"
 fi
 # discovery: mixed's layout on discovery_v1, 150 steps at 30 turns, about 300 s a step plus startup: its 780 min cap
-# plus STOP_GRACE_MIN.
-if [ "$kind" = discovery ]; then
+# plus STOP_GRACE_MIN. discovery2 runs 100 of those steps under the same caps.
+if [ "$kind" = discovery ] || [ "$kind" = discovery2 ]; then
   export GTM_MODAL_GPUS="${GTM_MODAL_GPUS:-B300:5}"
   export GTM_MODAL_TIMEOUT_MIN="${GTM_MODAL_TIMEOUT_MIN:-790}"
 fi

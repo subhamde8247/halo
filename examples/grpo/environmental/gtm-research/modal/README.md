@@ -2,7 +2,7 @@
 
 This folder runs gtm_research training and evaluation on Modal. Each job is one Blackwell container that holds the vLLM rollout server and the trainer or eval client, so weight sync runs over NCCL on localhost. `gtm_grpo_onebox.py`, launched through `run.sh`, trains a recipe or scores a checkpoint with an eval-only recipe. `eval_sh_onebox.py`, launched through `run_eval_sh.sh`, runs `../eval.sh` against a merged model. Both follow [Running Halo on Modal](../../../../../human-docs/modal.md): Halo's prebuilt images from ECR Public pinned to `1.3.0`, `.entrypoint([])`, the Volume `halo-runs` (v2) at `/mnt/halo`, and `volume.commit()` before a function returns. The images' own Halo 1.3.0 has no `gtm_research`, so the container runs this checkout's code.
 
-`../train_from_scratch.sh` runs the shipped adapter's two training stages on one 5-GPU node without Modal, with the commands `gtm_grpo_onebox.py` runs in its container. `train_from_scratch_onebox.py`, launched through `run_train_from_scratch.sh`, runs that script in one Modal container; see the last section.
+`../train_from_scratch.sh` runs the shipped adapter's three training stages on one 5-GPU node without Modal, with the commands `gtm_grpo_onebox.py` runs in its container. `train_from_scratch_onebox.py`, launched through `run_train_from_scratch.sh`, runs that script in one Modal container; see the last section.
 
 ## Prerequisites
 
@@ -32,21 +32,23 @@ The launchers need nothing outside this repo but `pip install modal` and a Modal
 
 Prerequisites in your workspace:
 
-- 5 x B300 for each training stage. The two stages behind the shipped adapter took about 770 minutes together, about 64 B300-hours.
+- 5 x B300 for each training stage. The three stages behind the shipped adapter took about 1,280 minutes together, about 107 B300-hours.
 - A Modal secret holding `LINKUP_PAUSE_API_KEY` (default name `gtm-search`, or set `GTM_MODAL_SEARCH_SECRET`) and one holding `HF_TOKEN` (default `huggingface`, or set `GTM_MODAL_HF_SECRET`). The token needs read access to the three datasets while they are private. The launch stops before any container starts when either secret is missing, naming the keys it must hold.
 - The Volume is `halo-runs` unless `GTM_MODAL_VOLUME` names another; it is created when missing.
 - `GTM_RUNS_BUCKET=<namespace>/<bucket>` adds the HF bucket log sync, with an `HF_TOKEN` that can write there. It is off unless set.
 
-Retrain the shipped adapter in two commands, each on 5 B300s:
+Retrain the shipped adapter in three commands, each on 5 B300s:
 
 ```bash
 cd examples/grpo/environmental/gtm-research/modal
 bash run.sh ttfs                                     # stage 1: 150 steps from the base model, about 510 min
 bash run.sh mixed --resume-run <ttfs run> --resume-checkpoint checkpoint-150 --warm-start \
   --extra=--max_steps=45                             # stage 2: 45 steps from stage 1's adapters, about 260 min
+bash run.sh discovery2 --resume-run <mixed run> --resume-checkpoint checkpoint-45 --warm-start \
+  --extra=--max_steps=80                             # stage 3: 80 steps from stage 2's adapters, about 506 min
 ```
 
-The ttfs kind's cap is 600 min in a 610 min Modal timeout, under Modal's 24 h limit. If stage 1 stops early anyway (a preemption or the cap), `bash run.sh ttfs --resume-run <ttfs run>` continues it from its newest finished checkpoint in a new run folder; stage 2 then takes that run's name. Stage 2's checkpoint-45 on the Volume is the shipped adapter. Score it with `bash run_eval_sh.sh full --adapter-run <mixed run> --adapter-checkpoint checkpoint-45`.
+The ttfs kind's cap is 600 min in a 610 min Modal timeout, under Modal's 24 h limit. If stage 1 stops early anyway (a preemption or the cap), `bash run.sh ttfs --resume-run <ttfs run>` continues it from its newest finished checkpoint in a new run folder; stage 2 then takes that run's name. Stage 3's checkpoint-80 on the Volume is the shipped adapter. The shipped stage 3 run had no `--max_steps` override and went on to step 100; the recipe's learning rate is constant after warmup, so stopping at 80 trains the same 80 steps. Score it with `bash run_eval_sh.sh full --adapter-run <discovery2 run> --adapter-checkpoint checkpoint-80`.
 
 ## Stopping a run
 
@@ -105,10 +107,10 @@ bash run.sh ttfs_eval --resume-run <stage 2 run> --resume-checkpoint checkpoint-
 `discovery` trains on config `discovery_v1` (halo-gtm `data/proposed_discovery_v1`) with `gptoss-20b-gtm-research-lora-ep1-discovery-onebox.yaml`: `mixed`'s layout, model, LoRA, batch, 30 turns, learning rate and grading as the mixed run trained, `clean_replayed_reasoning` and `fit_job_board_pages` on, on a 150-step schedule read in order that adds `mna_screen` tasks. It also turns on the training-only terms (`discovery_weight: 0.5`, `padding_penalty: 0.02` capped at 0.2, `repeat_penalty: 0.01` capped at 0.1), and `progress_credit` keeps only `team_tech_norm`, since the discovery term already pays funding. It saves every 5 steps and holds no eval; its wall cap is 780 min in a 790 min Modal timeout. Start it from a mixed checkpoint:
 
 ```bash
-bash run.sh discovery --resume-run gtm-modal-mixed-1211-0044-0ea2 --resume-checkpoint checkpoint-45 --warm-start
+bash run.sh discovery --resume-run <mixed run> --resume-checkpoint checkpoint-45 --warm-start
 ```
 
-`discovery2` is `discovery` for 100 steps with stronger training terms (`gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml`): `repeat_penalty: 0.03` capped at 0.3, `refetch_penalty: 0.02` capped at 0.2, and `padding_penalty_by_rule: {open_stack: 0.05}` with `padding_penalty_cap: 0.3`. Same layout, caps, dataset, learning rate and saves as `discovery`, and `discovery_eval` scores its checkpoints the same way.
+`discovery2` is `discovery` for 100 steps with stronger training terms (`gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml`): `repeat_penalty: 0.03` capped at 0.3, `refetch_penalty: 0.02` capped at 0.2, and `padding_penalty_by_rule: {open_stack: 0.05}` with `padding_penalty_cap: 0.3`. Same layout, caps, dataset, learning rate and saves as `discovery`, and `discovery_eval` scores its checkpoints the same way. The shipped adapter is checkpoint-80 of a `discovery2` run warm-started from the shipped stage 2 checkpoint-45, which makes it stage 3.
 
 `discovery_eval` is `mixed_eval` on the `discovery_v1` test split: `mixed_v1`'s 169 eval tasks, then 54 added `open_stack` and `mna_screen` tasks (`DISCOVERY_EVAL_TASKS` in `gtm_grpo_onebox.py`), 3 samples each in rounds of 171, with `clean_replayed_reasoning` and `fit_job_board_pages` on and none of the training-only terms. 669 episodes run in four rounds, so its wall cap is 200 min in a 210 min Modal timeout.
 
@@ -172,7 +174,7 @@ cd examples/grpo/environmental/gtm-research/modal
 $PY eval_sh_onebox.py --print-plan full                    # offline: server and eval.sh commands
 bash run_eval_sh.sh smoke                                  # base model, first 10 test rows, seed 0
 bash run_eval_sh.sh full                                   # base model, all 223 discovery_v1 test rows, seeds 0,1,2
-bash run_eval_sh.sh full --adapter-run <run> --adapter-checkpoint checkpoint-45
+bash run_eval_sh.sh full --adapter-run <run> --adapter-checkpoint checkpoint-80
 ```
 
 With `--adapter-run`, the container first merges that checkpoint into `unsloth/gpt-oss-20b-BF16` with `scripts/after_training/merge_peft_adapters.py`, since vLLM's `--enable-lora` does not serve gpt-oss expert LoRA. The server takes the training server's flags without `--weight-transfer-config` and `--enable-return-routed-experts`, with `--max-model-len 65536`, `--served-model-name <run>-<checkpoint>` and, for a merged copy, `--tokenizer unsloth/gpt-oss-20b-BF16`. The seeds run as concurrent `eval.sh` processes. Only `LINKUP_PAUSE_API_KEY` and `HF_TOKEN` reach `eval.sh`; every other search or render key is dropped, so a run that needed one fails. `--extra "<eval.sh flags>"` passes more `eval.sh` flags and the plan prints them. The smoke cap is 75 min and the full cap 330 min. Results land on the Volume at `/runs/<run name>/`: each seed's JSON and trajectories, `server.log` and `summary.json`, whose `mean_objective` per seed is the `mean_score` line `eval.sh` prints.
@@ -185,10 +187,10 @@ With `--adapter-run`, the container first merges that checkpoint into `unsloth/g
 cd examples/grpo/environmental/gtm-research/modal
 $PY train_from_scratch_onebox.py --print-plan smoke        # offline: the script command and the kept keys
 bash run_train_from_scratch.sh smoke                       # one optimizer step a stage, all three stages, 75 min cap
-bash run_train_from_scratch.sh full                        # the shipped retrain, 150 + 45 steps, 23 h cap
-bash run_train_from_scratch.sh full --stage3-steps 100     # and stage 3, only if the write-up names it
+bash run_train_from_scratch.sh full                        # the shipped retrain, 150 + 45 + 80 steps, 23 h cap
+bash run_train_from_scratch.sh full --stage3-steps 0       # stages 1 and 2 only
 ```
 
 Results land on the Volume at `/runs/<run name>/`: one folder a stage (`ttfs`, `mixed`, `discovery2`) with `config.yaml`, `server.log`, `train.log` and `checkpoints/checkpoint-N`, plus `train_from_scratch.log` and `status.json`. The status file holds the exit code, wall minutes, each stage's minutes, checkpoint files, step log lines and log tails.
 
-What has run on GPUs: `smoke` on 2026-12-12 (run `gtm-modal-trainfs-smoke-1211-2149-698b`, 35 min, exit 0). Each stage's server answered `/health` and was stopped after the stage. Each stage trained one step on 64 rollouts with a finite loss and `sampling/update_skipped` 0, and saved `checkpoints/checkpoint-1` with `adapter_model.safetensors`. Stages 2 and 3 logged the warm start from the previous stage's `checkpoint-1`. The stages took 11, 12 and 10 min. That step ran at learning rate 0, because the recipes warm up for 3 steps, so the smoke shows the pipeline runs end to end. It does not show that training moves the adapter. `full` has not run, so the 150 + 45 step retrain from this script is unverified; the shipped adapter came from `run.sh ttfs` and `run.sh mixed`.
+What has run on GPUs: `smoke` on 2026-12-12 (run `gtm-modal-trainfs-smoke-1211-2149-698b`, 35 min, exit 0). Each stage's server answered `/health` and was stopped after the stage. Each stage trained one step on 64 rollouts with a finite loss and `sampling/update_skipped` 0, and saved `checkpoints/checkpoint-1` with `adapter_model.safetensors`. Stages 2 and 3 logged the warm start from the previous stage's `checkpoint-1`. The stages took 11, 12 and 10 min. That step ran at learning rate 0, because the recipes warm up for 3 steps, so the smoke shows the pipeline runs end to end. It does not show that training moves the adapter. `full` has not run, so the 150 + 45 + 80 step retrain from this script is unverified; the shipped adapter came from `run.sh ttfs`, `run.sh mixed` and `run.sh discovery2`.

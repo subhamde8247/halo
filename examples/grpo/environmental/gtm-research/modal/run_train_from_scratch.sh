@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launches one train_from_scratch_onebox.py entrypoint on Modal, after the secret scan run.sh runs in the owner's setup.
 #   bash run_train_from_scratch.sh smoke                        # one step for each of the three stages, 75 min cap
-#   bash run_train_from_scratch.sh full [--stage3-steps 100]    # the shipped retrain, 23 h cap
+#   bash run_train_from_scratch.sh full [--stage3-steps 80]     # the shipped retrain, three stages, 23 h cap
 # GTM_BENCH, MODAL_PYTHON and GTM_RUNS_BUCKET: see modal_client.sh. A clean checkout needs only `pip install modal`.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

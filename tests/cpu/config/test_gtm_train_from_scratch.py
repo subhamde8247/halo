@@ -1,5 +1,6 @@
 """train_from_scratch.sh's --dry-run: stage 1 trains the ttfs recipe to step 150, stage 2 the mixed recipe for 45 steps
-from stage 1's checkpoint-150 adapters, the optional stage 3 is off by default, a one-step run of all three stages
+from stage 1's checkpoint-150 adapters, stage 3 the discovery2 recipe for 80 steps from stage 2's checkpoint-45 and
+names its checkpoint-80 as the adapter to ship, --stage3-steps 0 ends at stage 2, a one-step run of all three stages
 saves every step and warm-starts each stage from the last one's checkpoint-1, the server takes the Modal launcher's
 flags, and a real run refuses to start without LINKUP_PAUSE_API_KEY."""
 
@@ -8,6 +9,7 @@ import shlex
 import subprocess
 
 import pytest
+import yaml
 
 from tests.common.repo import REPO_ROOT, load_script_module
 
@@ -29,7 +31,7 @@ def dry_run_lines(out, *args):
 
 def stage_lines(lines, name):
     start = lines.index(f"# stage {name}")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("# stage ")), len(lines))
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("# ")), len(lines))
     return lines[start:end]
 
 
@@ -38,27 +40,47 @@ def trainer_args(stage):
     return shlex.split(line.split(" 2>&1 | tee ")[0])
 
 
-def test_the_two_stages_name_the_shipped_recipes_and_steps(tmp_path):
+def test_the_three_stages_name_the_shipped_recipes_and_steps(tmp_path):
     lines = dry_run_lines(tmp_path)
-    ttfs, mixed = stage_lines(lines, "ttfs"), stage_lines(lines, "mixed")
-    assert lines.index("# stage ttfs") < lines.index("# stage mixed")
-    assert any(TTFS in line for line in ttfs) and not any(MIXED in line for line in ttfs)
-    assert any(MIXED in line for line in mixed) and not any(TTFS in line for line in mixed)
-    first, second = trainer_args(ttfs), trainer_args(mixed)
+    ttfs, mixed, disc = (stage_lines(lines, name) for name in ("ttfs", "mixed", "discovery2"))
+    assert lines.index("# stage ttfs") < lines.index("# stage mixed") < lines.index("# stage discovery2")
+    for stage, recipe in zip((ttfs, mixed, disc), (TTFS, MIXED, DISCOVERY2), strict=True):
+        assert [r for r in (TTFS, MIXED, DISCOVERY2) if any(r in line for line in stage)] == [recipe]
+    first, second, third = trainer_args(ttfs), trainer_args(mixed), trainer_args(disc)
     assert "--max_steps=150" in first and not any(a.startswith("--init_adapter_from=") for a in first)
     assert f"--init_adapter_from={tmp_path}/ttfs/checkpoints/checkpoint-150" in second
     assert "--max_steps=45" in second and "--max_steps=150" not in second
-    for args in (first, second):
+    # The shipped stage 3 warm-started from stage 2's checkpoint-45 adapters and ships its checkpoint-80.
+    assert f"--init_adapter_from={tmp_path}/mixed/checkpoints/checkpoint-45" in third
+    assert "--max_steps=80" in third
+    for args in (first, second, third):
         assert "--nproc_per_node=4" in args and "--attn_implementation=flash_attention_4" in args
         assert "CUDA_VISIBLE_DEVICES=1,2,3,4" in args
         assert not any(a.startswith("--save_steps=") for a in args)
+        assert not any(a.startswith("--resume_from_checkpoint=") for a in args)
     # The trainer refuses a non-empty output dir, and the stage folder holds the config and logs.
     assert f"--output_dir={tmp_path}/ttfs/checkpoints" in first
     assert f"--output_dir={tmp_path}/mixed/checkpoints" in second
+    assert f"--output_dir={tmp_path}/discovery2/checkpoints" in third
     # A fresh server for each stage, stopped after it.
-    for stage in (ttfs, mixed):
+    for stage in (ttfs, mixed, disc):
         assert sum("setsid" in line for line in stage) == 1 and stage[-1].startswith("kill -TERM")
+    assert lines[-1] == f"# the adapter to ship: {tmp_path}/discovery2/checkpoints/checkpoint-80"
+
+
+def test_stage3_steps_0_ends_at_stage_2(tmp_path):
+    lines = dry_run_lines(tmp_path, "--stage3-steps", "0")
     assert "# stage discovery2" not in lines and not any(DISCOVERY2 in line for line in lines)
+    assert lines[-1] == f"# the adapter to ship: {tmp_path}/mixed/checkpoints/checkpoint-45"
+
+
+def test_the_stage_recipes_hold_a_constant_learning_rate():
+    # A stage that --max_steps stops before its recipe's max_steps trains as the first steps of the full recipe only
+    # under a schedule that does not depend on max_steps; the shipped stage 3 ran discovery2 to 100 and ships step 80.
+    for recipe in (TTFS, MIXED, DISCOVERY2):
+        config = yaml.safe_load((REPO_ROOT / recipe).read_text(encoding="utf-8"))
+        assert config["lr_scheduler_type"] == "constant_with_warmup", recipe
+        assert config["max_steps"] >= {TTFS: 150, MIXED: 45, DISCOVERY2: 80}[recipe]
 
 
 def test_a_one_step_run_of_three_stages_saves_every_step_and_chains_the_warm_starts(tmp_path):

@@ -4,9 +4,9 @@ extra eval.sh flag goes through --extra and is printed in the plan.
 
     python eval_sh_onebox.py --print-plan smoke                       # the plan, offline, no Modal login
     bash run_eval_sh.sh smoke                                         # base model, first 10 test rows, seed 0
-    bash run_eval_sh.sh smoke --adapter-run <run> --adapter-checkpoint checkpoint-45
+    bash run_eval_sh.sh smoke --adapter-run <run> --adapter-checkpoint checkpoint-80
     bash run_eval_sh.sh full                                          # base model, every test row, seeds 0,1,2
-    bash run_eval_sh.sh full --adapter-run <run> --adapter-checkpoint checkpoint-45
+    bash run_eval_sh.sh full --adapter-run <run> --adapter-checkpoint checkpoint-80
 
 An adapter checkpoint on the Volume (GTM_MODAL_VOLUME, default halo-runs; /runs/<run>/checkpoints/checkpoint-N) is merged into the base with
 scripts/after_training/merge_peft_adapters.py first, since a gpt-oss expert-LoRA adapter is folded by the streaming

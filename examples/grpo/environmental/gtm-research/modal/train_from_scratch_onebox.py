@@ -4,8 +4,8 @@ with its output on the Volume. The script starts and stops its own vLLM server f
 
     python train_from_scratch_onebox.py --print-plan smoke    # the plan, offline, no Modal login
     bash run_train_from_scratch.sh smoke                      # one optimizer step for each of the three stages
-    bash run_train_from_scratch.sh full                       # the shipped retrain: 150 + 45 steps, no stage 3
-    bash run_train_from_scratch.sh full --stage3-steps 100    # and stage 3, only if the write-up names it
+    bash run_train_from_scratch.sh full                       # the shipped retrain: 150 + 45 + 80 steps
+    bash run_train_from_scratch.sh full --stage3-steps 0      # stages 1 and 2 only, ending at stage 2's adapter
 
 smoke checks that the script trains: each stage's server comes up, one step trains and saves checkpoint-1, and the
 next stage warm-starts from it. full is for organisers who want the retrain in one container; nothing here has run it.
@@ -35,12 +35,12 @@ import gtm_grpo_onebox as box  # noqa: E402
 SCRIPT = "examples/grpo/environmental/gtm-research/train_from_scratch.sh"
 GPU = "B300:5"
 SMOKE_TIMEOUT_MIN = 75
-# The two shipped stages took about 770 min; stage 3's 100 steps add several hours. Modal's limit is 24 h.
+# The three shipped stages took about 1,280 min through the Modal launcher. Modal's limit is 24 h.
 FULL_TIMEOUT_MIN = 23 * 60
 # The script's own stop time before Modal's timeout, so status.json is written and the Volume committed.
 STATUS_GRACE_MIN = 5
 STAGES = ("ttfs", "mixed", "discovery2")
-STEPS = {"smoke": (1, 1, 1), "full": (150, 45, 0)}
+STEPS = {"smoke": (1, 1, 1), "full": (150, 45, 80)}
 # The keys the script may see; the search secret also carries Tavily and Rewind keys, which this path must not need.
 KEPT_KEYS = {"LINKUP_PAUSE_API_KEY", "HF_TOKEN"}
 DROPPED_KEYS = {
@@ -186,7 +186,7 @@ def smoke() -> None:
 
 
 @app.local_entrypoint()
-def full(stage3_steps: int = 0) -> None:
+def full(stage3_steps: int = 80) -> None:
     plan = build_plan("full", stage3_steps)
     log_plan(plan)
     box.require_secrets([box.HF_SECRET, box.SEARCH_SECRET])

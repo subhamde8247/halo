@@ -2,7 +2,7 @@
 
 `gtm_research` (`halo/environments/tasks/gtm_research/`) trains an agent to answer company-research questions: which teams at a company use a technology, which of five companies hires most, which startups raised a round. It is a port of the gtm_bench harness. The model gets three tools, `web_search`, `fetch_page` and `search_job_board`, with gtm_bench's schemas and result shapes, and finishes with one JSON object. The reward is the gtm_bench grader's score of that object: `[0, 1]` under most rules, `[-1, 1]` under the two signed rules (see [Grading](#grading)).
 
-Recipes live in `examples/grpo/environmental/gptoss/vllm/`. The shipped adapter trains in two stages: `gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml` for 150 steps from the base model, then `gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml` for 45 steps from stage 1's adapters. `gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml` is the eval recipe. `gptoss-20b-gtm-research-lora-ep1.yaml` is the base recipe the others started from.
+Recipes live in `examples/grpo/environmental/gptoss/vllm/`. The shipped adapter trains in three stages: `gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml` for 150 steps from the base model, then `gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml` for 45 steps from stage 1's adapters, then `gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml` for 80 steps from stage 2's adapters. Stage 3 trains on config `discovery_v1`, whose train split adds M&A tasks, with the training-only `padding_penalty_by_rule`, `repeat_penalty` and `refetch_penalty` terms. `gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml` is the eval recipe. `gptoss-20b-gtm-research-lora-ep1.yaml` is the base recipe the others started from.
 
 ## Dataset
 
@@ -180,7 +180,7 @@ The harmony template states one level in its system message (`Reasoning: <level>
 
 ### Training on Linkup Pause
 
-Both shipped recipes search Linkup Pause live and cache what they read. Their tool settings, all under `environment_kwargs`:
+The three shipped recipes search Linkup Pause live and cache what they read. Their tool settings, all under `environment_kwargs`:
 
 - `tool_mode: replay-or-live` with `snapshot_dir` a local directory: the first call with given arguments goes to the web and is recorded, and every later one replays. The recipes name `/tmp/halo/gtm-research-snapshot-cache/<recipe>`; the Modal launcher (`gtm_grpo_onebox.py`) points it at `/tmp/halo/gtm-research-snapshot-cache/<run name>`, so every run starts empty. The environment creates the directory when it checks its backend. Give a run started some other way a fresh directory too, because pages fetched live (not from Pause) change over time.
 - `search_provider: linkup_pause`. Pause searches a frozen index, so a `web_search` with the same query, `max_results` and profile returns the same hits in every rollout and step, and replaying the first answer changes nothing. That is what makes the cache valid across rollouts and steps. Under Tavily a cached search would hide the web's drift; under Pause there is none to hide.
@@ -202,7 +202,7 @@ A trained adapter is first folded into the base model, since vLLM's `--enable-lo
 
 ```bash
 python3 scripts/after_training/merge_peft_adapters.py \
-    --adapter_dir <run>/checkpoint-45 --output_dir /scratch/merged/<name>
+    --adapter_dir <run>/checkpoint-80 --output_dir /scratch/merged/<name>
 ```
 
 Serve on the vLLM image, whose entrypoint is `vllm serve` (flags: [Rollout Servers](../../../../infrastructure/rollout-servers.md#vllm), [GPT-OSS](../../../../models/gpt-oss.md#serving-for-grpo-vllm)). These are the training server's flags without weight sync and routed-expert capture. `--served-model-name` is the name `eval.sh --model` asks for, and a merged copy takes the base model's tokenizer:

@@ -131,7 +131,8 @@ def test_the_train_from_scratch_smoke_runs_one_step_a_stage_into_the_volume():
     for flag in ("--stage1-steps", "--stage2-steps", "--stage3-steps"):
         assert cmd[cmd.index(flag) + 1] == "1"
     assert cmd[cmd.index("--output-dir") + 1] == f"/mnt/halo/runs/{plan['run_name']}"
-    assert wrapper.build_plan("full")["steps"] == [150, 45, 0]
+    assert wrapper.build_plan("full")["steps"] == [150, 45, 80]
+    assert wrapper.build_plan("full", 0)["steps"] == [150, 45, 0]
     assert wrapper.DROPPED_KEYS.isdisjoint({"LINKUP_PAUSE_API_KEY", "HF_TOKEN"})
     assert "TAVILY_API_KEY" in wrapper.DROPPED_KEYS
 

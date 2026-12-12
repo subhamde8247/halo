@@ -160,7 +160,6 @@ _EXPECTED = {
         "conversation_field": "'prompt'",
         "generate_eval_examples": "False",
         "images_field": "None",
-        "init_adapter_from": "None",
         "interleaved_thinking": "False",
         "model_supports_system_role": "True",
         "mtp_head_source": "None",

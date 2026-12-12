@@ -1,8 +1,8 @@
 # Eval only, in one Modal container: the 169 test tasks of config mixed_v1 of subham8247/gtm-research-rl (halo-gtm
 # data/proposed_mixed_v1/eval.csv: 72 hiring_rank_range, 36 team_tech, 30 funding_screen, 14 mna_screen, 9 open_stack,
 # 8 tech_presence_v2), 3 samples each, scored once at step 0 and no training step after it. It scores the base model,
-# or with gtm_grpo_onebox.py's --resume-run <run> --warm-start a checkpoint's adapters (a mixed or ttfs GRPO run's, or
-# an SFT run's from gtm_sft_onebox.py), which the train-begin weight push ships to the server before the eval.
+# or with gtm_grpo_onebox.py's --resume-run <run> --warm-start a checkpoint's adapters (a mixed or ttfs GRPO run's),
+# which the train-begin weight push ships to the server before the eval.
 # The environment is the mixed recipe's (mixed-onebox.yaml), 30 turns, with no progress_credit: hiring, M&A, open_stack
 # and tech_presence grade as main_eval grades them plus count_near_shown on hiring_rank_range_tied, and team_tech and
 # funding_screen as ttfs_eval grades them. rollout_max_episode_tokens is the mixed recipe's 22,500.
@@ -28,7 +28,7 @@ expert_parallel_size: 1
 fsdp_reshard_after_forward: false
 
 # --- LoRA (the parser's defaults: r=16, alpha=32; gradient checkpointing on, which eager needs) ---
-# The main arm's targets, rank and scaling, so a warm start restores a main-arm or teacher-SFT adapter tensor for tensor.
+# The main arm's targets, rank and scaling, so a warm start restores a GRPO adapter tensor for tensor.
 use_peft: true
 lora_target_modules:
 - q_proj

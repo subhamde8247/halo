@@ -1,8 +1,7 @@
 # Eval only, in one Modal container: the 66 test tasks of config tt_fs_v3 of subham8247/gtm-research-rl (halo-gtm
 # data/proposed_tt_fs_v3/eval.csv: 36 team_tech, 30 funding_screen), 3 samples each, scored once at step 0 and no
 # training step after it. It scores the base model, or with gtm_grpo_onebox.py's --resume-run <run> --warm-start a
-# checkpoint's adapters (a GRPO run's or an SFT run's from gtm_sft_onebox.py), which the train-begin weight push ships
-# to the server before the eval.
+# GRPO checkpoint's adapters, which the train-begin weight push ships to the server before the eval.
 # Graded as the main arm grades (main-onebox.yaml's environment, 20 turns), plus gold_gated_share on team_tech,
 # team_tech_norm and funding_screen, team_unbacked_gold_credit 0.5 and amount_near_company on funding_screen.
 # slice_by_task is on, so the eval line in train.log carries eval_task/<task_id>/* beside the eval_family/<family>/*
@@ -28,7 +27,7 @@ expert_parallel_size: 1
 fsdp_reshard_after_forward: false
 
 # --- LoRA (the parser's defaults: r=16, alpha=32; gradient checkpointing on, which eager needs) ---
-# The main arm's targets, rank and scaling, so a warm start restores a main-arm or teacher-SFT adapter tensor for tensor.
+# The main arm's targets, rank and scaling, so a warm start restores a GRPO adapter tensor for tensor.
 use_peft: true
 lora_target_modules:
 - q_proj

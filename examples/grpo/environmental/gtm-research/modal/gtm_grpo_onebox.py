@@ -1131,7 +1131,7 @@ def parse_resume(kind: str, run: str, checkpoint: str, warm_start: bool, extra: 
         return None
     if kind in ("check", "init"):
         raise SystemExit(f"{kind} trains nothing, so it takes no --resume-run")
-    # An exact resume would restore an optimizer the eval never uses, and an SFT checkpoint saves none.
+    # An exact resume would restore an optimizer the eval never uses.
     if kind in EVAL_ONLY_KINDS and not warm_start:
         raise SystemExit(f"{kind} trains nothing; add --warm-start to score --resume-run's adapters")
     if not RESUME_RUN_NAME.fullmatch(run):

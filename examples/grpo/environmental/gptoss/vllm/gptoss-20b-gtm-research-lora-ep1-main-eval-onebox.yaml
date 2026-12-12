@@ -1,8 +1,8 @@
 # Eval only, in one Modal container: the 137 test tasks of config main_arm of subham8247/gtm-research-rl (halo-gtm
 # data/proposed_main_arm/eval.csv: 72 hiring_rank_range, 14 mna_screen, 9 open_stack, 8 tech_presence_v2, 19 team_tech,
 # 15 funding_screen), 3 samples each, scored once at step 0 and no training step after it. It scores the base model,
-# or with gtm_grpo_onebox.py's --resume-run <run> --warm-start a checkpoint's adapters (a GRPO run's or an SFT run's
-# from gtm_sft_onebox.py), which the train-begin weight push ships to the server before the eval. It shows whether
+# or with gtm_grpo_onebox.py's --resume-run <run> --warm-start a GRPO checkpoint's adapters, which the train-begin
+# weight push ships to the server before the eval. It shows whether
 # training on team_tech and funding_screen (the ttfs kind) moved the other families.
 # The environment is ttfs-eval-onebox.yaml's, 20 turns. Hiring, M&A, open_stack and tech_presence grade as the main arm
 # grades them (main-onebox.yaml: the same tool view, job-board filter, hiring gate and credit, and free backed M&A
@@ -30,7 +30,7 @@ expert_parallel_size: 1
 fsdp_reshard_after_forward: false
 
 # --- LoRA (the parser's defaults: r=16, alpha=32; gradient checkpointing on, which eager needs) ---
-# The main arm's targets, rank and scaling, so a warm start restores a main-arm or teacher-SFT adapter tensor for tensor.
+# The main arm's targets, rank and scaling, so a warm start restores a GRPO adapter tensor for tensor.
 use_peft: true
 lora_target_modules:
 - q_proj

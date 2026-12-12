@@ -26,7 +26,7 @@ expert_parallel_size: 1
 fsdp_reshard_after_forward: false
 
 # --- LoRA (the parser's defaults: r=16, alpha=32; gradient checkpointing on, which eager needs) ---
-# The main arm's targets, rank and scaling, so a warm start restores a main-arm or teacher-SFT adapter tensor for tensor.
+# The main arm's targets, rank and scaling, so a warm start restores a GRPO adapter tensor for tensor.
 use_peft: true
 lora_target_modules:
 - q_proj

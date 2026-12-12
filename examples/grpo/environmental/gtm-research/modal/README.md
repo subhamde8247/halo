@@ -2,7 +2,7 @@
 
 This folder runs gtm_research training and evaluation on Modal. Each job is one Blackwell container that holds the vLLM rollout server and the trainer or eval client, so weight sync runs over NCCL on localhost. `gtm_grpo_onebox.py`, launched through `run.sh`, trains a recipe or scores a checkpoint with an eval-only recipe. `eval_sh_onebox.py`, launched through `run_eval_sh.sh`, runs `../eval.sh` against a merged model. Both follow [Running Halo on Modal](../../../../../human-docs/modal.md): Halo's prebuilt images from ECR Public pinned to `1.3.0`, `.entrypoint([])`, the Volume `halo-runs` (v2) at `/mnt/halo`, and `volume.commit()` before a function returns. The images' own Halo 1.3.0 has no `gtm_research`, so the container runs this checkout's code.
 
-`../train_from_scratch.sh` runs the shipped adapter's two training stages on one 5-GPU node without Modal, with the commands `gtm_grpo_onebox.py` runs in its container.
+`../train_from_scratch.sh` runs the shipped adapter's two training stages on one 5-GPU node without Modal, with the commands `gtm_grpo_onebox.py` runs in its container. `train_from_scratch_onebox.py`, launched through `run_train_from_scratch.sh`, runs that script in one Modal container; see the last section.
 
 ## Prerequisites
 
@@ -176,3 +176,19 @@ bash run_eval_sh.sh full --adapter-run <run> --adapter-checkpoint checkpoint-45
 ```
 
 With `--adapter-run`, the container first merges that checkpoint into `unsloth/gpt-oss-20b-BF16` with `scripts/after_training/merge_peft_adapters.py`, since vLLM's `--enable-lora` does not serve gpt-oss expert LoRA. The server takes the training server's flags without `--weight-transfer-config` and `--enable-return-routed-experts`, with `--max-model-len 65536`, `--served-model-name <run>-<checkpoint>` and, for a merged copy, `--tokenizer unsloth/gpt-oss-20b-BF16`. The seeds run as concurrent `eval.sh` processes. Only `LINKUP_PAUSE_API_KEY` and `HF_TOKEN` reach `eval.sh`; every other search or render key is dropped, so a run that needed one fails. `--extra "<eval.sh flags>"` passes more `eval.sh` flags and the plan prints them. The smoke cap is 75 min and the full cap 330 min. Results land on the Volume at `/runs/<run name>/`: each seed's JSON and trajectories, `server.log` and `summary.json`, whose `mean_objective` per seed is the `mean_score` line `eval.sh` prints.
+
+## train_from_scratch_onebox.py: train_from_scratch.sh on Modal
+
+`train_from_scratch_onebox.py` runs `../train_from_scratch.sh` in one container with `gtm_grpo_onebox.py`'s image, Volume and secrets on 5 B300s. The script starts and stops its own vLLM server for each stage. Only `LINKUP_PAUSE_API_KEY` and `HF_TOKEN` reach it; every other search or render key is dropped.
+
+```bash
+cd examples/grpo/environmental/gtm-research/modal
+$PY train_from_scratch_onebox.py --print-plan smoke        # offline: the script command and the kept keys
+bash run_train_from_scratch.sh smoke                       # one optimizer step a stage, all three stages, 75 min cap
+bash run_train_from_scratch.sh full                        # the shipped retrain, 150 + 45 steps, 23 h cap
+bash run_train_from_scratch.sh full --stage3-steps 100     # and stage 3, only if the write-up names it
+```
+
+Results land on the Volume at `/runs/<run name>/`: one folder a stage (`ttfs`, `mixed`, `discovery2`) with `config.yaml`, `server.log`, `train.log` and `checkpoints/checkpoint-N`, plus `train_from_scratch.log` and `status.json`. The status file holds the exit code, wall minutes, each stage's minutes, checkpoint files, step log lines and log tails.
+
+What has run on GPUs: `smoke` on 2026-12-12 (run `gtm-modal-trainfs-smoke-1211-2149-698b`, 35 min, exit 0). Each stage's server answered `/health` and was stopped after the stage. Each stage trained one step on 64 rollouts with a finite loss and `sampling/update_skipped` 0, and saved `checkpoints/checkpoint-1` with `adapter_model.safetensors`. Stages 2 and 3 logged the warm start from the previous stage's `checkpoint-1`. The stages took 11, 12 and 10 min. That step ran at learning rate 0, because the recipes warm up for 3 steps, so the smoke shows the pipeline runs end to end. It does not show that training moves the adapter. `full` has not run, so the 150 + 45 step retrain from this script is unverified; the shipped adapter came from `run.sh ttfs` and `run.sh mixed`.

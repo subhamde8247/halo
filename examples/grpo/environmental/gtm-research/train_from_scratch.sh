@@ -22,7 +22,11 @@
 #
 # It runs the commands modal/gtm_grpo_onebox.py runs inside its container, with the same server flags, trainer
 # environment, FlashAttention-4 override and warm start (--init_adapter_from), and a fresh server for each stage, as
-# each Modal run gets its own container. It has been checked by --dry-run only, never run on GPUs.
+# each Modal run gets its own container. On GPUs it has run one optimizer step a stage, all three stages, on 5 B300s
+# on Modal through modal/train_from_scratch_onebox.py (2026-12-12): each server came up and stopped, each step trained
+# on 64 rollouts and saved checkpoint-1, and stages 2 and 3 loaded the last stage's adapters. That step ran at learning
+# rate 0 (the recipes warm up for 3 steps), so it checked the pipeline, not that training moves the adapter. The full
+# 150 + 45 step retrain has not run from this script; the shipped adapter came from the Modal launcher.
 #
 # Images. The server comes from public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 (entrypoint `vllm serve`) and the
 # trainer from public.ecr.aws/whitecircle/halo:blackwell-1.3.0. The Modal launcher does not run them side by side:

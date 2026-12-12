@@ -114,7 +114,7 @@ def test_the_training_terms_are_taken_on_a_training_kind():
 
 
 def test_the_container_lays_yaml_values_over_the_recipe():
-    config = yaml.safe_load((REPO_ROOT / box.MIXED_RECIPE).read_text(encoding="utf-8"))
+    config = yaml.safe_load((REPO_ROOT / box.TTFS_RECIPE).read_text(encoding="utf-8"))
     before = dict(config["environment_kwargs"])
     lines = box.apply_env_set(
         config,
@@ -200,11 +200,11 @@ def test_the_discovery_recipe_is_the_mixed_run_plus_the_training_terms():
         "repeat_penalty": 0.01,
         "repeat_penalty_cap": 0.1,
     }
-    # The mixed run turned clean_replayed_reasoning on with --env-set, and the discovery recipes fit job-board pages
-    # under the observation cap; every other setting is the mixed recipe's.
-    assert found["clean_replayed_reasoning"] is True
+    # The discovery recipes fit job-board pages under the observation cap; every other setting is the mixed recipe's,
+    # clean_replayed_reasoning included.
+    assert found["clean_replayed_reasoning"] is True and mixed["clean_replayed_reasoning"] is True
     assert found["fit_job_board_pages"] is True and "fit_job_board_pages" not in mixed
-    differ = {"progress_credit", "clean_replayed_reasoning", "fit_job_board_pages", "snapshot_dir", *TRAINING_TERMS}
+    differ = {"progress_credit", "fit_job_board_pages", "snapshot_dir", *TRAINING_TERMS}
     assert {k: v for k, v in found.items() if k not in differ} == {k: v for k, v in mixed.items() if k not in differ}
     eval_kwargs = environment_kwargs(box.DISCOVERY_EVAL_RECIPE)
     assert not {"progress_credit", *TRAINING_TERMS} & set(eval_kwargs)

@@ -74,7 +74,7 @@ bash run.sh ttfs_eval --resume-run <stage 2 run> --resume-checkpoint checkpoint-
 bash run.sh ttfs_eval --resume-run <stage 2 run> --resume-checkpoint checkpoint-50 --warm-start
 ```
 
-`mixed` trains on config `mixed_v1` (halo-gtm `data/proposed_mixed_v1/CHANGES.md`) with `gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml`: `ttfs`'s layout, model, LoRA, batch, learning rate 1e-5 and warmup, on a 50-step schedule read in order, each step 3 hiring_rank_range, 1 open_stack, 1 tech_presence_v2, 1 team_tech and 2 funding_screen tasks x 8 samples. It runs 30 turns with `rollout_max_episode_tokens: 22500`, keeps the two context budgets, and grades as `ttfs` grades (`progress_credit` included) plus `count_near_shown` on `hiring_rank_range_tied`. It is meant to start from a `ttfs` checkpoint with `--warm-start`, which loads only the adapters, so the step count, optimizer, warmup and data position start fresh on the new dataset. The run holds no eval, for `ttfs`'s reason; `mixed_eval` scores its checkpoints, saved every 5 steps. Its wall cap is 280 min in a 290 min Modal timeout, about 300 s a step plus startup.
+`mixed` trains on config `mixed_v1` (halo-gtm `data/proposed_mixed_v1/CHANGES.md`) with `gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml`: `ttfs`'s layout, model, LoRA, batch, learning rate 1e-5 and warmup, on a 50-step schedule read in order, each step 3 hiring_rank_range, 1 open_stack, 1 tech_presence_v2, 1 team_tech and 2 funding_screen tasks x 8 samples. It runs 30 turns with `rollout_max_episode_tokens: 22500`, keeps the two context budgets, and grades as `ttfs` grades (`progress_credit` included) plus `count_near_shown` on `hiring_rank_range_tied`, with `clean_replayed_reasoning` on. It is meant to start from a `ttfs` checkpoint with `--warm-start`, which loads only the adapters, so the step count, optimizer, warmup and data position start fresh on the new dataset. The run holds no eval, for `ttfs`'s reason; `mixed_eval` scores its checkpoints, saved every 5 steps. Its wall cap is 280 min in a 290 min Modal timeout, about 300 s a step plus startup.
 
 `mixed_eval` is `main_eval` on the `mixed_v1` test split. It runs `gptoss-20b-gtm-research-lora-ep1-mixed-eval-onebox.yaml` on 2 B300s and 64 CPU cores: the 169 test tasks (72 hiring_rank_range, 36 team_tech, 30 funding_screen, 14 mna_screen, 9 open_stack, 8 tech_presence_v2) with 3 samples each, 507 episodes in three rounds of 171, 171 and 165, at 30 turns. It grades as `mixed` grades without `progress_credit`. Its wall cap is 150 min in a 160 min Modal timeout.
 
@@ -99,7 +99,6 @@ bash run.sh mixed_eval --resume-run <run> --resume-checkpoint checkpoint-N --war
 ```bash
 bash run.sh ttfs_eval --env-set clean_replayed_reasoning=true
 bash run.sh ttfs_eval --resume-run <run> --resume-checkpoint checkpoint-N --warm-start --env-set clean_replayed_reasoning=true
-bash run.sh mixed --resume-run <ttfs run> --resume-checkpoint checkpoint-150 --warm-start --env-set clean_replayed_reasoning=true
 ```
 
 The training-only terms of the [gtm_research settings](../../../../../agent-docs/training-methods/async-grpo/environments/tasks/gtm-research.md) go on a training kind the same way. `padding_penalty` needs `evidence_credit: on`, which the mixed recipe sets:

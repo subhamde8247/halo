@@ -133,9 +133,10 @@ def test_it_needs_replayed_reasoning():
         _env(clean_replayed_reasoning="yes")
 
 
-# The discovery recipes set it, as the mixed run and every mixed_eval run did with --env-set; any other recipe leaves
-# it to the launch.
+# The mixed recipe sets it, as the shipped stage 2 ran, and so do the discovery recipes; any other recipe leaves it to
+# the launch.
 SETS_IT = {
+    "gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml",
     "gptoss-20b-gtm-research-lora-ep1-discovery-onebox.yaml",
     "gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml",
     "gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml",
@@ -143,7 +144,7 @@ SETS_IT = {
 
 
 @pytest.mark.parametrize("recipe", sorted(EXAMPLES.rglob("*.yaml")), ids=lambda p: p.name)
-def test_only_the_discovery_recipes_set_it(recipe):
+def test_only_the_mixed_and_discovery_recipes_set_it(recipe):
     kwargs = (yaml.safe_load(recipe.read_text(encoding="utf-8")) or {}).get("environment_kwargs") or {}
     assert ("clean_replayed_reasoning" in kwargs) == (recipe.name in SETS_IT)
     if recipe.name in SETS_IT:

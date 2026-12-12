@@ -1,4 +1,4 @@
-"""The Modal launchers outside the owner's setup: run.sh and run_eval_sh.sh fall back to `python -m modal`, skip the
+"""The Modal launchers outside the owner's setup: run.sh, run_eval_sh.sh and run_train_from_scratch.sh fall back to `python -m modal`, skip the
 halo-gtm secret scan and leave the HF bucket log sync off, while the owner's halo-gtm checkout keeps its client, scan
 and bucket; secret and Volume names come from the shell, a missing secret names the keys it needs, and the ttfs kind's
 default cap fits its 150-step schedule."""
@@ -48,7 +48,11 @@ def launch(script, args, tmp_path, **env):
 
 @pytest.mark.parametrize(
     ("script", "args", "entrypoint"),
-    [("run.sh", ["ttfs"], "gtm_grpo_onebox.py::ttfs"), ("run_eval_sh.sh", ["smoke"], "eval_sh_onebox.py::smoke")],
+    [
+        ("run.sh", ["ttfs"], "gtm_grpo_onebox.py::ttfs"),
+        ("run_eval_sh.sh", ["smoke"], "eval_sh_onebox.py::smoke"),
+        ("run_train_from_scratch.sh", ["smoke"], "train_from_scratch_onebox.py::smoke"),
+    ],
 )
 def test_a_clean_checkout_uses_python_m_modal_and_no_scan_or_bucket(tmp_path, script, args, entrypoint):
     client = stub(tmp_path / "bin/python")
@@ -116,6 +120,20 @@ def test_the_ttfs_default_cap_fits_the_whole_schedule():
     # The shipped stage 1 ran 150 steps in about 510 min.
     assert box.DEFAULT_CAPS["ttfs"] >= 510
     assert box.DEFAULT_CAPS["ttfs"] + box.STOP_GRACE_MIN <= box.KIND_TIMEOUT_MIN["ttfs"] <= box.MODAL_MAX_TIMEOUT_MIN
+
+
+def test_the_train_from_scratch_smoke_runs_one_step_a_stage_into_the_volume():
+    pytest.importorskip("modal")
+    wrapper = load_script_module("examples/grpo/environmental/gtm-research/modal/train_from_scratch_onebox.py")
+    plan = wrapper.build_plan("smoke")
+    cmd = wrapper.script_command(plan)
+    assert cmd[:2] == ["bash", "examples/grpo/environmental/gtm-research/train_from_scratch.sh"]
+    for flag in ("--stage1-steps", "--stage2-steps", "--stage3-steps"):
+        assert cmd[cmd.index(flag) + 1] == "1"
+    assert cmd[cmd.index("--output-dir") + 1] == f"/mnt/halo/runs/{plan['run_name']}"
+    assert wrapper.build_plan("full")["steps"] == [150, 45, 0]
+    assert wrapper.DROPPED_KEYS.isdisjoint({"LINKUP_PAUSE_API_KEY", "HF_TOKEN"})
+    assert "TAVILY_API_KEY" in wrapper.DROPPED_KEYS
 
 
 if __name__ == "__main__":

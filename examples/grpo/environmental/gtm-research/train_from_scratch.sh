@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Retrains the shipped gtm_research adapter for gpt-oss-20b on one node with 5 GPUs, without Modal:
-#   stage 1  gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml from the base model, 150 steps
-#   stage 2  gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml warm-started from stage 1's checkpoint-150, 45 steps
-# The adapter to ship is <output dir>/mixed/checkpoint-45.
+#   stage 1  gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml from the base model: team tech and funding tasks
+#            (dataset config tt_fs_v3), 150 steps
+#   stage 2  gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml warm-started from stage 1's checkpoint-150: all task
+#            families (config mixed_v1), 45 steps, with the mixed recipe (no discovery reward term)
+#   stage 3  optional, off by default: gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml warm-started from stage
+#            2's last checkpoint: config discovery_v1 with the discovery2 recipe's training-only penalties
+# The adapter to ship is <output dir>/mixed/checkpoint-45. Stage 3 is an experiment that is still running; enable it
+# with --stage3-steps 100 only if the write-up says the shipped adapter came from it.
 #
-#   bash examples/grpo/environmental/gtm-research/train_from_scratch.sh [--output-dir DIR] [--dry-run]
+#   bash examples/grpo/environmental/gtm-research/train_from_scratch.sh [--output-dir DIR]
+#       [--stage1-steps 150] [--stage2-steps 45] [--stage3-steps 0] [--dry-run]
 #
 # --output-dir defaults to $HALO_SCRATCH/gtm-research-from-scratch, else /tmp/halo/gtm-research-from-scratch.
+# --stageN-steps sets a stage's optimizer steps; 0 skips stage 3. A stage shorter than its recipe's save interval
+# saves every step instead, so checkpoint-N exists for the next stage's warm start.
 # --dry-run prints every command it would run and runs none.
 #
 # Hardware: 5 Blackwell GPUs (the runs used B300), the vLLM rollout server on GPU 0 and 4 trainer ranks on GPUs 1-4.
@@ -35,6 +43,10 @@ repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
 recipes="examples/grpo/environmental/gptoss/vllm"
 stage1_recipe="$recipes/gptoss-20b-gtm-research-lora-ep1-ttfs-onebox.yaml"
 stage2_recipe="$recipes/gptoss-20b-gtm-research-lora-ep1-mixed-onebox.yaml"
+stage3_recipe="$recipes/gptoss-20b-gtm-research-lora-ep1-discovery2-onebox.yaml"
+stage1_steps=150
+stage2_steps=45
+stage3_steps=0
 model="unsloth/gpt-oss-20b-BF16"
 port=8000
 group_port=51216
@@ -46,11 +58,25 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --output-dir) output_dir="${2:?--output-dir needs a directory}"; shift 2 ;;
     --output-dir=*) output_dir="${1#*=}"; shift ;;
+    --stage1-steps) stage1_steps="${2:?--stage1-steps needs a number}"; shift 2 ;;
+    --stage1-steps=*) stage1_steps="${1#*=}"; shift ;;
+    --stage2-steps) stage2_steps="${2:?--stage2-steps needs a number}"; shift 2 ;;
+    --stage2-steps=*) stage2_steps="${1#*=}"; shift ;;
+    --stage3-steps) stage3_steps="${2:?--stage3-steps needs a number}"; shift 2 ;;
+    --stage3-steps=*) stage3_steps="${1#*=}"; shift ;;
     --dry-run) dry_run=1; shift ;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
+
+for n in "$stage1_steps" "$stage2_steps" "$stage3_steps"; do
+  case "$n" in ''|*[!0-9]*) echo "step counts are whole numbers, got '$n'" >&2; exit 2 ;; esac
+done
+if [ "$stage1_steps" -lt 1 ] || [ "$stage2_steps" -lt 1 ]; then
+  echo "stages 1 and 2 need at least one step each" >&2
+  exit 2
+fi
 
 if [ "$dry_run" = 0 ]; then
   if [ -z "${LINKUP_PAUSE_API_KEY:-}" ]; then
@@ -139,9 +165,28 @@ stop_server() {
 }
 trap stop_server EXIT
 
+# Sets $steps_args to the trainer overrides for a stage of $1 steps from recipe $2: --max_steps, and --save_steps
+# when the recipe's save interval is longer than the stage, so the stage still ends with checkpoint-<steps>.
+step_overrides() {
+  local every
+  every="$(sed -n 's/^save_steps: *\([0-9]*\).*/\1/p' "$repo/$2")"
+  steps_args=("--max_steps=$1")
+  if [ -n "$every" ] && [ "$1" -lt "$every" ]; then steps_args+=("--save_steps=$1"); fi
+}
+
+# Stops the script when stage $1's run left no finished checkpoint-$2 for the next stage or the ship.
+require_checkpoint() {
+  local checkpoint="$output_dir/$1/checkpoint-$2"
+  if [ "$dry_run" = 0 ] && [ ! -f "$checkpoint/trainer_state.json" ]; then
+    echo "$checkpoint has no trainer_state.json: stage $1 did not finish its step-$2 save" >&2
+    exit 1
+  fi
+}
+
 # One stage: write its config, start a fresh server on GPU 0, train on GPUs 1-4, stop the server.
 run_stage() {
   local name="$1" recipe="$2"; shift 2
+  local started="$SECONDS"
   local dir="$output_dir/$name"
   local config="$dir/config.yaml" cache="$output_dir/snapshot-cache/$name"
   local url="http://127.0.0.1:$port"
@@ -174,13 +219,20 @@ run_stage() {
   echo "stage $name: trainer on GPUs 1-4, log $dir/train.log"
   (cd "$repo" && "${trainer_env[@]}" "${trainer_cmd[@]}") 2>&1 | tee -a "$dir/train.log"
   stop_server
+  echo "stage $name: server stopped; the stage took $(( (SECONDS - started) / 60 )) min"
 }
 
-run_stage ttfs "$stage1_recipe" --max_steps=150
-stage1_checkpoint="$output_dir/ttfs/checkpoint-150"
-if [ "$dry_run" = 0 ] && [ ! -f "$stage1_checkpoint/trainer_state.json" ]; then
-  echo "$stage1_checkpoint has no trainer_state.json: stage 1 did not finish its step-150 save" >&2
-  exit 1
+step_overrides "$stage1_steps" "$stage1_recipe"
+run_stage ttfs "$stage1_recipe" "${steps_args[@]}"
+require_checkpoint ttfs "$stage1_steps"
+step_overrides "$stage2_steps" "$stage2_recipe"
+run_stage mixed "$stage2_recipe" "--init_adapter_from=$output_dir/ttfs/checkpoint-$stage1_steps" "${steps_args[@]}"
+require_checkpoint mixed "$stage2_steps"
+last="mixed/checkpoint-$stage2_steps"
+if [ "$stage3_steps" -gt 0 ]; then
+  step_overrides "$stage3_steps" "$stage3_recipe"
+  run_stage discovery2 "$stage3_recipe" "--init_adapter_from=$output_dir/$last" "${steps_args[@]}"
+  require_checkpoint discovery2 "$stage3_steps"
+  last="discovery2/checkpoint-$stage3_steps"
 fi
-run_stage mixed "$stage2_recipe" "--init_adapter_from=$stage1_checkpoint" --max_steps=45
-[ "$dry_run" = 1 ] || echo "done: the adapter is $output_dir/mixed/checkpoint-45"
+[ "$dry_run" = 1 ] || echo "done: the last stage's adapter is $output_dir/$last"

@@ -2,6 +2,8 @@
 
 This folder runs gtm_research training and evaluation on Modal. Each job is one Blackwell container that holds the vLLM rollout server and the trainer or eval client, so weight sync runs over NCCL on localhost. `gtm_grpo_onebox.py`, launched through `run.sh`, trains a recipe or scores a checkpoint with an eval-only recipe. `eval_sh_onebox.py`, launched through `run_eval_sh.sh`, runs `../eval.sh` against a merged model. Both follow [Running Halo on Modal](../../../../../human-docs/modal.md): Halo's prebuilt images from ECR Public pinned to `1.3.0`, `.entrypoint([])`, the Volume `halo-runs` (v2) at `/mnt/halo`, and `volume.commit()` before a function returns. The images' own Halo 1.3.0 has no `gtm_research`, so the container runs this checkout's code.
 
+`../train_from_scratch.sh` runs the shipped adapter's two training stages on one 5-GPU node without Modal, with the commands `gtm_grpo_onebox.py` runs in its container.
+
 ## Prerequisites
 
 1. Modal installed and logged in, with Image Builder `2025.06` or newer:

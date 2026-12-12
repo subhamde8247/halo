@@ -119,7 +119,7 @@ See [Training on Linkup Pause](#training-on-linkup-pause) for the shipped recipe
 | `hiring_near_credit` | `0.5` | The count credit both companies of a pair need for order credit wherever hiring order is gated `near`, including under `evidence_credit: on`. 0.25 admits counts within about 2x of gold. A value outside (0, 1] is refused at construction |
 | `job_board_function_filter` | `off` | `off`, `on` or `per_task` (`false` and `true` read as `off` and `on`). On, under `tool_view: v2`, `search_job_board` gains a `function` argument (`software_data`, `sales`, `marketing`, `finance`, `hr`, `legal`) and its result gains `matched_function` and `function_rule` (see [Tool view](#tool-view)). `per_task` turns it on only for rows whose `job_board_function_filter` column is true; the other rows' requests, the trainer's re-render and scoring samples carry the schema without `function`, and their calls with it are refused. The column must be in `context_fields`, and hiring rows are also sliced `hiring_filter/on` and `hiring_filter/off`. Off, the schema and results are unchanged byte for byte; under `v1` anything but `off` is refused at construction |
 | `neutral_backed_extras` | none | Under `evidence_credit: on`, the rules named (`funding_screen`, `mna_screen`) charge nothing in precision for an extra a shown text backs; unbacked extras and filter breakers keep their cost. Logs `episode/neutral_extras` |
-| `neutral_extra_backing` | `named` | Which backed extras `neutral_backed_extras` frees: `named` every one the usual check backs (a text naming the company and an amount within 1.6x, or the target and the acquirer), `dated` only one whose backing text also writes a year the prompt names and, for M&A, names the acquirer other than as "<word> & Co"; `prompt_filters` as `dated`, but the backing text must show, within 300 characters of the item's name, a date in the prompt's window (a month of it with its year, or the year when the window spans whole years), the headquarters place the prompt names (country, adjective or a major city) and the round stage it asks for |
+| `neutral_extra_backing` | `named` | Which backed extras `neutral_backed_extras` frees: `named` every one the usual check backs (a text naming the company and an amount within 1.6x, or the target and the acquirer), `dated` only one whose backing text also writes a year the prompt names and, for M&A, names the acquirer other than as `<word> & Co`; `prompt_filters` as `dated`, but the backing text must show, within 300 characters of the item's name, a date in the prompt's window (a month of it with its year, or the year when the window spans whole years), the headquarters place the prompt names (country, adjective or a major city) and the round stage it asks for |
 | `amount_near_company` | none | Under `evidence_credit: on`, the rules named (`funding_screen`) back a listed company only with an amount within 1.6x of the stated one written within 150 characters of the company's name, and read the €, £ and ₹ marks of shown pages as EUR, GBP and INR. A rule outside that list is refused at construction |
 | `count_near_shown` | none | Under `evidence_credit: on`, the hiring rules named (`hiring_rank_tied`, `hiring_rank_range_tied`) back a stated count only when it is within 1.41x either way of a count a `search_job_board` call for that company returned for its query: a match total (`matched`, `matched_any`, `matched_title`, `matched_function`), one of those summed over the company's distinct queries, or a count of distinct postings listed. Off, a count is backed when it is at most the largest figure shown, so a small guess passes. Board totals and per-department counts never back. A rule outside that list is refused at construction |
 | `progress_credit` | none | Training only. Maps rules (`funding_screen`, `team_tech`, `team_tech_norm`) to a weight w in [0, 1] and needs `evidence_credit: on`. An answered episode of a named rule earns the shaping component `progress_credit` = w x progress x (1 - score), logged as `reward/progress_credit` beside the unchanged `reward/objective` and `outcome/score`, with the progress share as `episode/progress`. Progress for `funding_screen` is the share of gold rounds a tool result names with the round's amount (within 1.6x) written within 150 characters of the name, listed or not. For the team rules it is the share of gold teams that a page the reply cites names with the technology and the company, cited by a listed gold team or by a specific listed name that is not a board department label or the cited posting's title. The reward stays at most 1, and listing a gold item always pays more than only finding it. Leave it out of eval recipes, so their reward is the plain score |
@@ -196,22 +196,34 @@ The trainer process needs `LINKUP_PAUSE_API_KEY`: the backend check refuses to s
 
 ## Evaluation
 
-Serve the model on the vLLM image (flags: [Rollout Servers](../../../../infrastructure/rollout-servers.md#vllm), [GPT-OSS](../../../../models/gpt-oss.md#serving-for-grpo-vllm)):
+`eval.sh` scores one served model on config `discovery_v1`'s 223 test tasks by default, under the rollout contract of `gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml`. The commands below are the ones `modal/eval_sh_onebox.py` runs in its container.
+
+A trained adapter is first folded into the base model, since vLLM's `--enable-lora` does not serve gpt-oss expert LoRA. Run this in the trainer image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`) from the repo root; skip it to score the base model:
 
 ```bash
-HALO_SCRATCH=/path/to/scratch VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0 \
-VLLM_MODEL=unsloth/gpt-oss-20b-BF16 VLLM_CUDA_DEVICES=0 VLLM_TP=1 \
-VLLM_TOOL_PARSER_PLUGIN=/opt/gpt_oss_text_tool_parser.py VLLM_TOOL_PARSER=gpt_oss_text \
-VLLM_REASONING_PARSER_PLUGIN=/opt/gpt_oss_reasoning_parser.py VLLM_REASONING_PARSER=openai_gptoss \
-VLLM_CHAT_TEMPLATE=/jinja-templates/gpt-oss/gpt-oss-harmony.jinja VLLM_EXTRA_ARGS="--max-model-len 16384" \
-docker compose -f docker-compose.vllm.yml up -d vllm-server
+python3 scripts/after_training/merge_peft_adapters.py \
+    --adapter_dir <run>/checkpoint-45 --output_dir /scratch/merged/<name>
 ```
 
-Then run the test split under the recipe's rollout contract:
+Serve on the vLLM image, whose entrypoint is `vllm serve` (flags: [Rollout Servers](../../../../infrastructure/rollout-servers.md#vllm), [GPT-OSS](../../../../models/gpt-oss.md#serving-for-grpo-vllm)). These are the training server's flags without weight sync and routed-expert capture. `--served-model-name` is the name `eval.sh --model` asks for, and a merged copy takes the base model's tokenizer:
 
 ```bash
-VLLM_SERVER_URL=http://localhost:8000 bash examples/grpo/environmental/gtm-research/eval.sh \
-    --model unsloth/gpt-oss-20b-BF16 --seed 0
+docker run --rm --gpus '"device=0"' --network host -v "$PWD:$PWD" -v /scratch:/scratch \
+  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 \
+  /scratch/merged/<name> --host 127.0.0.1 --port 8000 --tensor-parallel-size 1 \
+  --gpu-memory-utilization 0.85 --dtype auto --moe-backend triton \
+  --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching \
+  --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py --enable-auto-tool-choice --tool-call-parser gpt_oss_text \
+  --chat-template "$PWD/jinja-templates/gpt-oss/gpt-oss-harmony.jinja" \
+  --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py --reasoning-parser openai_gptoss \
+  --max-model-len 65536 --served-model-name <name> --tokenizer unsloth/gpt-oss-20b-BF16
+```
+
+For the base model, serve `unsloth/gpt-oss-20b-BF16` with `--served-model-name unsloth/gpt-oss-20b-BF16` and no `--tokenizer`. Then run the test split, once per seed (`eval_sh_onebox.py`'s full run uses seeds 0, 1 and 2):
+
+```bash
+VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-research/eval.sh \
+    --model <name> --seed 0
 ```
 
 `eval.sh` also takes `--variant <tag>`, appended to the result file names, and the environment overrides `--max_turns`, `--answer_turn_tools`, `--answer_retries`, `--reasoning_effort_research`, `--reasoning_effort_answer`, `--keep_reasoning_across_turns`, `--fetch_page_chars`, `--search_snippet_chars`, `--job_board_jobs`, `--job_snippet_chars`, `--tool_view`, `--max_observation_chars`, `--keep_tool_results`, `--elided_result_chars`, `--elided_job_urls`, `--context_budget_tokens` and `--budget_wrap_up_frac`, each laid over the recipe's value. A larger view or budget needs a larger `--max-model-len` on the server.
@@ -221,6 +233,8 @@ The script runs in `replay-or-live` on Linkup Pause by default: a call the snaps
 Results and trajectories go to `$HALO_DATA_ROOT/eval/gtm-research/`, bucketed by family. Mean reward can be negative on the signed rules. The line after the report prints `mean_score`, the mean of `reward/objective`: each episode's grader score floored at 0, without the tool and turn prices `mean_reward` carries. It is the number `eval_sh_onebox.py` reports as `mean_objective`.
 
 On Modal, `examples/grpo/environmental/gtm-research/modal/` runs this eval (`eval_sh_onebox.py`) and the training recipes (`gtm_grpo_onebox.py`), each in one container that holds the rollout server and the client or trainer ([its README](../../../../../examples/grpo/environmental/gtm-research/modal/README.md)).
+
+To retrain the shipped adapter on one 5-GPU node without Modal, run [`train_from_scratch.sh`](../../../../../examples/grpo/environmental/gtm-research/train_from_scratch.sh); `--dry-run` prints its commands.
 
 ## Differences from gtm_bench
 

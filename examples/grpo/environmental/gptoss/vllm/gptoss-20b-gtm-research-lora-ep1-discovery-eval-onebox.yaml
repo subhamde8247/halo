@@ -66,7 +66,7 @@ environment_kwargs:
   tool_success_reward: 0.0
   tool_error_penalty: 0.05
   no_tool_use_penalty: 0.1
-  final_answer_turn: true          # turn 20 answers with no tools offered; one retry (turn 21) when it gives no answer
+  final_answer_turn: true          # turn 30 answers with no tools offered; one retry (turn 31) when it gives no answer
   # The main arm's budgets for the server's 65,536-token window: the 16 most recent results stay whole, and a research
   # turn whose next prompt passes 42,000 tokens leads into the answer turn.
   keep_tool_results: 16

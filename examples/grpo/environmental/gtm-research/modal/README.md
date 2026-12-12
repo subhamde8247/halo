@@ -125,16 +125,6 @@ GPU options and Modal's timeout are fixed when the app is defined, so they come 
 
 Logs go to `hf://buckets/subham8247/gtm-research-runs/runs/<run name>/` every 180 s and at exit: `train.log`, `metrics.log` (the metric lines of `train.log`), `trainer_gpu.csv`, `server_gpu.csv`, `config.yaml` and `init_check.log`. The two GPU CSVs are one `nvidia-smi -l 1` over every GPU, split by index, so the server's rows are GPU 0 and not a separate machine. The run also writes `server.log`, `gpu.csv`, `preflight.txt` (GPUs, NVLink topology, `/dev/shm` and disk, memory) and `status.json` (exit code, reason, wall minutes). Every file is also copied to the Volume at `/runs/<run name>/`. Each sync also uploads the per-step completion parquets the trainer wrote since the last one to `completions/completions_<step>/rank<r>.parquet` under the same bucket folder. Checkpoints go only to the Volume, at `/runs/<run name>/checkpoints`.
 
-Untested, since nothing here has run on Modal yet:
-
-- The image build: the `COPY --from` of the vLLM image's `dist-packages` into a venv on the Blackwell image, the `LD_LIBRARY_PATH` filter, and the `uv pip install` of `huggingface_hub==2.6.0` (the version with bucket uploads) into `/opt/hf-sync`.
-- vLLM's CUDA 13 wheels on the NGC CUDA of the Blackwell image and Modal's driver.
-- NCCL picking P2P between two processes that each see one GPU.
-- `/dev/shm` size for Ray and NCCL. `preflight.txt` records it.
-- FA4 memory on gpt-oss-20b rows of 32k tokens and longer. The smoke caps rows at 16k.
-- How fast both processes load the model from the Volume's HF cache, and the Volume's room and speed for 42 GB merged saves (`save_total_limit: 4` keeps up to four).
-- The bucket upload with the `HF_TOKEN` from the `huggingface` secret.
-
 ### Continuing from a saved checkpoint
 
 `--resume-run <run name>` starts the new run from a checkpoint the earlier run saved on the Volume. `--resume-checkpoint checkpoint-N` picks one; without it the container takes the newest `checkpoint-N` whose `trainer_state.json` exists, which a save writes last, so an interrupted save is never picked. The new run gets its own run name and `checkpoints/` folder, so the source run's checkpoints are never rotated away. `--print-plan` takes the same three flags and prints the mode and the trainer override.
@@ -150,3 +140,17 @@ bash run.sh mixed --resume-run <ttfs run> --resume-checkpoint checkpoint-150 --w
 ```
 
 The wall-clock cap stops the trainer with SIGTERM and no final save, so a run loses the steps since its last `save_steps` multiple. A save of the adapters, optimizer shards and scheduler took about 3 s against 200 to 300 s steps, so `--extra=--save_steps=1` costs about 1% and loses at most one step; `save_total_limit` keeps the newest few.
+
+## eval_sh_onebox.py: eval.sh on Modal
+
+`eval_sh_onebox.py` runs `../eval.sh` the way a judge reruns it: one B300 container serves the model with vLLM and runs `eval.sh` once per seed against it, changing only `--model` and `--seed`. It reuses `gtm_grpo_onebox.py`'s image, Volume and secrets.
+
+```bash
+cd examples/grpo/environmental/gtm-research/modal
+$PY eval_sh_onebox.py --print-plan full                    # offline: server and eval.sh commands
+bash run_eval_sh.sh smoke                                  # base model, first 10 test rows, seed 0
+bash run_eval_sh.sh full                                   # base model, all 223 discovery_v1 test rows, seeds 0,1,2
+bash run_eval_sh.sh full --adapter-run <run> --adapter-checkpoint checkpoint-45
+```
+
+With `--adapter-run`, the container first merges that checkpoint into `unsloth/gpt-oss-20b-BF16` with `scripts/after_training/merge_peft_adapters.py`, since vLLM's `--enable-lora` does not serve gpt-oss expert LoRA. The server takes the training server's flags without `--weight-transfer-config` and `--enable-return-routed-experts`, with `--max-model-len 65536`, `--served-model-name <run>-<checkpoint>` and, for a merged copy, `--tokenizer unsloth/gpt-oss-20b-BF16`. The seeds run as concurrent `eval.sh` processes. Only `LINKUP_PAUSE_API_KEY` and `HF_TOKEN` reach `eval.sh`; every other search or render key is dropped, so a run that needed one fails. `--extra "<eval.sh flags>"` passes more `eval.sh` flags and the plan prints them. The smoke cap is 75 min and the full cap 330 min. Results land on the Volume at `/runs/<run name>/`: each seed's JSON and trajectories, `server.log` and `summary.json`, whose `mean_objective` per seed is the `mean_score` line `eval.sh` prints.

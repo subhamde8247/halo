@@ -118,7 +118,7 @@ finetune:
   generated_with: ["OpenRouter: openai/gpt-oss-120b", "OpenRouter: google/gemma-4-26b-a4b-it"]    # models that generated the data, each as "<service>: <model>"
   eval_command: "VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-research/eval.sh --model <name> --seed <int>"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "https://huggingface.co/datasets/subham8247/gtm-research-rl, config discovery_v1, split test, with job boards from https://huggingface.co/datasets/subham8247/gtm-research-frozen-boards"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/SubhamDe2021/status/2132219884020941046"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------

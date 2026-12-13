@@ -153,6 +153,8 @@ def training_row(row: TaskRow) -> dict[str, str]:
 
 # The one file that names the current task sets (examples/grpo/environmental/gtm-research/task_set.env).
 TASK_SET_FILE = Path(__file__).resolve().parents[4] / "examples/grpo/environmental/gtm-research/task_set.env"
+# The sets the published dataset was built from, used when TASK_SET_FILE, which git does not track, is absent.
+PUBLISHED_TASK_SET = ("v3_5", "ext_v4", "2026-12-03", "2026-12-05")
 
 
 @dataclass(frozen=True)
@@ -187,6 +189,8 @@ class TaskSet:
 
 def read_task_set(path: str | Path = TASK_SET_FILE) -> TaskSet:
     """The ``KEY=value`` lines of a task-set file. Raises ``ValueError`` naming a missing key."""
+    if Path(path) == TASK_SET_FILE and not TASK_SET_FILE.is_file():
+        return TaskSet(*PUBLISHED_TASK_SET)
     values: dict[str, str] = {}
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         line = line.strip()

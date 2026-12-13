@@ -1,3 +1,4 @@
+# An earlier arm: config main_arm is no longer published, and the shipped adapter never trained on it.
 # Eval only, in one Modal container: the 137 test tasks of config main_arm of subham8247/gtm-research-rl (halo-gtm
 # data/proposed_main_arm/eval.csv: 72 hiring_rank_range, 14 mna_screen, 9 open_stack, 8 tech_presence_v2, 19 team_tech,
 # 15 funding_screen), 3 samples each, scored once at step 0 and no training step after it. It scores the base model,

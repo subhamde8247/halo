@@ -17,7 +17,7 @@ Recipes live in `examples/grpo/environmental/gptoss/vllm/`. The shipped adapter 
 | `heldout` | `tasks_<GTM_TASK_SET>_heldout_people_count.csv` |
 | `<GTM_EXT_TASK_SET>` | `tasks_<GTM_EXT_TASK_SET>_train.csv` / `tasks_<GTM_EXT_TASK_SET>_eval.csv` |
 
-The published `subham8247/gtm-research-rl` holds only configs `discovery_v1` (its default), `mixed_v1`, `tt_fs_v3` and `main_arm`; the configs in this table are not published, so `eval.sh --config default` and a recipe that names the dataset without a config cannot load them from it. The `*_fresh.csv` files are not built. The ext gold was read from job boards frozen on 2026-12-05, so run that config with `frozen_boards_dir` or `frozen_boards_repo` set (see [Frozen job boards](#frozen-job-boards)).
+The published `subham8247/gtm-research-rl` holds configs `discovery_v1` (its default), `mixed_v1`, `tt_fs_v3` and `fresh_v1` (see [Generate fresh tasks](#generate-fresh-tasks)); the configs in this table are not published, so `eval.sh --config default` and a recipe that names the dataset without a config cannot load them from it. The `*_fresh.csv` files are not built. The ext gold was read from job boards frozen on 2026-12-05, so run that config with `frozen_boards_dir` or `frozen_boards_repo` set (see [Frozen job boards](#frozen-job-boards)). The `main` and `main_eval` recipes and launcher kinds belong to an earlier arm whose config, `main_arm`, is no longer published; the shipped adapter never trained on it.
 
 ```bash
 python scripts/before_training/build_gtm_research_dataset.py \
@@ -235,6 +235,19 @@ Results and trajectories go to `$HALO_DATA_ROOT/eval/gtm-research/`, bucketed by
 On Modal, `examples/grpo/environmental/gtm-research/modal/` runs this eval (`eval_sh_onebox.py`) and the training recipes (`gtm_grpo_onebox.py`), each in one container that holds the rollout server and the client or trainer ([its README](../../../../../examples/grpo/environmental/gtm-research/modal/README.md)).
 
 To retrain the shipped adapter on one 5-GPU node without Modal, run [`train_from_scratch.sh`](../../../../../examples/grpo/environmental/gtm-research/train_from_scratch.sh); `--dry-run` prints its commands.
+
+## Generate fresh tasks
+
+Config `fresh_v1` of `subham8247/gtm-research-rl` is a held-back pool of 127 test tasks that no other published config asks: 83 hiring_rank_range, 21 team_tech, 15 funding_screen and 8 tech_presence_v2. `scripts/before_training/generate_gtm_research_tasks.py` serves that pool first and then builds new tasks. `eval.sh --tasks_file` scores the file it writes:
+
+```bash
+python scripts/before_training/generate_gtm_research_tasks.py --family hiring_rank_range --n 100 --seed 1 \
+    --out /tmp/gtm-tasks/hiring.parquet
+VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-research/eval.sh \
+    --model <name> --seed 0 --tasks_file /tmp/gtm-tasks/hiring.parquet
+```
+
+hiring_rank_range and team_tech go past the pool. The script builds them from the frozen boards in `subham8247/gtm-research-frozen-boards` and the posting labels in that dataset's `labels/` folder, with no model call and no API key. A new task never repeats a company and function, or a company and product, that a published or pool row asks. Team tech picks from 45 products: the 13 of the published team_tech tasks and 32 more whose names mean nothing else in a job posting. Generated hiring tasks set `job_board_function_filter` to true, so `search_job_board` takes a `function` argument in them. funding_screen and tech_presence_v2 stop at the pool, because their keys came from sumble.com. M&A and open stack have no fresh tasks. `eval.sh --config fresh_v1` scores the whole pool. `--tasks_file` takes the script's parquet or CSV and runs it under the discovery_v1 recipe, sampling and context fields; it refuses `--no_frozen_boards`, since the gold came from the frozen boards.
 
 ## Differences from gtm_bench
 

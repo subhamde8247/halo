@@ -112,6 +112,15 @@ VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-resea
 
 The Step 3 line is `finetune.eval_command`. It pins the sampling above through the eval recipe `gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml`, so base and adapter sample alike. It reads `subham8247/gtm-research-rl` and `subham8247/gtm-research-frozen-boards` from Hugging Face. The number to compare with the result above is the `mean_score` line it prints.
 
+### Fresh tasks
+
+Dataset config `fresh_v1` holds 127 test tasks that no other published config asks, and the generator serves them before it builds new hiring and team tech tasks from the frozen boards.
+
+```bash
+python scripts/before_training/generate_gtm_research_tasks.py --family hiring_rank_range --n 100 --seed 1 --out /tmp/gtm-tasks/hiring.parquet
+VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-research/eval.sh --model sales-research-lora --seed 0 --tasks_file /tmp/gtm-tasks/hiring.parquet
+```
+
 ## What it builds on
 
 Nothing. I reused no one else's published work, so `builds_on` is empty. The sumble.com data behind four answer keys is listed under third-party materials in the write-up.

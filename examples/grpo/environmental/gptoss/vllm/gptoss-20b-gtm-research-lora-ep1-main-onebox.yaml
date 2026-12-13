@@ -1,3 +1,4 @@
+# An earlier arm: config main_arm is no longer published, and the shipped adapter never trained on it.
 # Main arm, 150 steps, in one Modal container: config main_arm of subham8247/gtm-research-rl (halo-gtm
 # data/proposed_main_arm/README.md). 461 train tasks laid out step by step in schedule.csv: each step holds 1 hiring
 # task (filter on and filter off in turn), 3 team_tech and 1 each of funding_screen, mna_screen, open_stack and

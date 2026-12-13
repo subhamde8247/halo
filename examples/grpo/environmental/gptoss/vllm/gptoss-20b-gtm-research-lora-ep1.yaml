@@ -102,7 +102,8 @@ prefetch_depth: 1
 # (gold JSON), family, task_id, grading_rule and answer_format_block, which the environment appends to the system prompt.
 # Two rules score -1 to 1, so the reward and outcome/score can be negative; outcome/solve_rate counts scores of 1.
 dataset:
-- subham8247/gtm-research-rl
+# Config discovery_v1, the published dataset's default; the task set task_set.env names is not published.
+- subham8247/gtm-research-rl:discovery_v1
 context_fields: [family, task_id, grading_rule, answer_format_block]
 
 # --- GRPO objective ---

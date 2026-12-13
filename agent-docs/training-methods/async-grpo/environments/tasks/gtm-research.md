@@ -17,7 +17,7 @@ Recipes live in `examples/grpo/environmental/gptoss/vllm/`. The shipped adapter 
 | `heldout` | `tasks_<GTM_TASK_SET>_heldout_people_count.csv` |
 | `<GTM_EXT_TASK_SET>` | `tasks_<GTM_EXT_TASK_SET>_train.csv` / `tasks_<GTM_EXT_TASK_SET>_eval.csv` |
 
-The `*_fresh.csv` files are not built. The ext gold was read from job boards frozen on 2026-12-05, so run that config with `frozen_boards_dir` or `frozen_boards_repo` set (see [Frozen job boards](#frozen-job-boards)).
+The published `subham8247/gtm-research-rl` holds only configs `discovery_v1` (its default), `mixed_v1`, `tt_fs_v3` and `main_arm`; the configs in this table are not published, so `eval.sh --config default` and a recipe that names the dataset without a config cannot load them from it. The `*_fresh.csv` files are not built. The ext gold was read from job boards frozen on 2026-12-05, so run that config with `frozen_boards_dir` or `frozen_boards_repo` set (see [Frozen job boards](#frozen-job-boards)).
 
 ```bash
 python scripts/before_training/build_gtm_research_dataset.py \

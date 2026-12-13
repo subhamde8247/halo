@@ -5,7 +5,8 @@
 # Options:
 #   --config <name>              dataset config: discovery_v1 (default, the reported test split), default (GTM_TASK_SET in
 #                                task_set.env), that file's GTM_EXT_TASK_SET, or
-#                                dev (the harness sweep's dev split of train tasks; needs frozen boards like the ext set)
+#                                dev (the harness sweep's dev split of train tasks; needs frozen boards like the ext set).
+#                                Only discovery_v1 is in the published dataset; the other three fail to load from it.
 #   --tool_mode <mode>           replay-or-live (default: the recording when present, the web otherwise, recording
 #                                what it fetches), or replay (the recording only; no API key, no web)
 #   --frozen_boards_dir <dir>    gtm_bench's frozen job boards on local disk; default: the dataset FROZEN_BOARDS_REPO

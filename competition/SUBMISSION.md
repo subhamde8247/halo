@@ -50,17 +50,67 @@ bash run.sh discovery2 --resume-run <mixed run> --resume-checkpoint checkpoint-4
 
 What a retrain will not reproduce exactly. I committed the recipes after training and some tool-text fixes after stages 1 and 2. Base and adapter are evaluated under identical settings. Training fixes no seed and rollouts call live search. A retrain gives a different adapter with, I expect, a similar score, which I have not tested. The write-up has the full list.
 
-Eval, on one node with one GPU. The eval needs `LINKUP_PAUSE_API_KEY` and no other key. No sandbox and no container start, since the tools are HTTP calls made by the eval process. Fold the adapter into the base model, then serve the merged folder inside `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`. For the base model, serve `unsloth/gpt-oss-20b-BF16` directly.
+Eval, on one node with one GPU. Every command below runs as pasted. The only value to change is the seed.
+
+- Halo image, for the merge and for `eval.sh`, from the repo root: `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`
+- vLLM image, for serving: `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`
+- Key: `LINKUP_PAUSE_API_KEY` in the environment of `eval.sh`. No other key, no sandbox and no container start, since the tools are HTTP calls made by the eval process.
 
 ```bash
-python3 scripts/after_training/merge_peft_adapters.py --adapter_dir <adapter dir> --output_dir <merged dir>
-
-vllm serve <merged dir> --host 127.0.0.1 --port 8000 --tensor-parallel-size 1 --gpu-memory-utilization 0.85 --dtype auto --moe-backend triton --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py --enable-auto-tool-choice --tool-call-parser gpt_oss_text --chat-template jinja-templates/gpt-oss/gpt-oss-harmony.jinja --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py --reasoning-parser openai_gptoss --max-model-len 65536 --served-model-name <name> --tokenizer unsloth/gpt-oss-20b-BF16
-
-VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-research/eval.sh --model <name> --seed <int>
+export LINKUP_PAUSE_API_KEY=<your Linkup Pause key>
+export WORK=/scratch/sales-research
+mkdir -p "$WORK"
 ```
 
-The last line is `finetune.eval_command`. It runs in the same Blackwell image and pins the sampling above through the eval recipe `gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml`, so base and adapter sample alike. It reads `subham8247/gtm-research-rl` and `subham8247/gtm-research-frozen-boards` from Hugging Face.
+Step 1, adapter only. Download the adapter at a pinned revision and fold it into the base model. vLLM's `--enable-lora` does not serve gpt-oss expert LoRA, so the merge stays. The script picks its streaming merge by itself for this adapter and loads no model.
+
+```bash
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('subham8247/gpt-oss-20b-sales-research-lora', revision='ce04dfa929680159a86e66070a3597673fbe0fbd', local_dir='$WORK/adapter')"
+
+python3 scripts/after_training/merge_peft_adapters.py --adapter_dir "$WORK/adapter" --output_dir "$WORK/merged"
+```
+
+Step 2, serve one model at a time on port 8000. The vLLM image's entrypoint is `vllm serve`. The two commands differ only in the model, the served name and the tokenizer flag.
+
+Base model, served as `unsloth/gpt-oss-20b-BF16`:
+
+```bash
+docker run --rm --gpus '"device=0"' --network host -v "$PWD:$PWD" \
+  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 \
+  unsloth/gpt-oss-20b-BF16 --host 127.0.0.1 --port 8000 --tensor-parallel-size 1 \
+  --gpu-memory-utilization 0.85 --dtype auto --moe-backend triton \
+  --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching \
+  --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py --enable-auto-tool-choice --tool-call-parser gpt_oss_text \
+  --chat-template "$PWD/jinja-templates/gpt-oss/gpt-oss-harmony.jinja" \
+  --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py --reasoning-parser openai_gptoss \
+  --max-model-len 65536 --served-model-name unsloth/gpt-oss-20b-BF16
+```
+
+Trained adapter, served as `sales-research-lora`:
+
+```bash
+docker run --rm --gpus '"device=0"' --network host -v "$PWD:$PWD" -v "$WORK:$WORK" \
+  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 \
+  "$WORK/merged" --host 127.0.0.1 --port 8000 --tensor-parallel-size 1 \
+  --gpu-memory-utilization 0.85 --dtype auto --moe-backend triton \
+  --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching \
+  --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py --enable-auto-tool-choice --tool-call-parser gpt_oss_text \
+  --chat-template "$PWD/jinja-templates/gpt-oss/gpt-oss-harmony.jinja" \
+  --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py --reasoning-parser openai_gptoss \
+  --max-model-len 65536 --served-model-name sales-research-lora --tokenizer unsloth/gpt-oss-20b-BF16
+```
+
+Step 3, score the model that is being served. Run once per seed, 0, 1 and 2.
+
+```bash
+# base model
+VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-research/eval.sh --model unsloth/gpt-oss-20b-BF16 --seed 0
+
+# trained adapter
+VLLM_SERVER_URL=http://127.0.0.1:8000 bash examples/grpo/environmental/gtm-research/eval.sh --model sales-research-lora --seed 0
+```
+
+The Step 3 line is `finetune.eval_command`. It pins the sampling above through the eval recipe `gptoss-20b-gtm-research-lora-ep1-discovery-eval-onebox.yaml`, so base and adapter sample alike. It reads `subham8247/gtm-research-rl` and `subham8247/gtm-research-frozen-boards` from Hugging Face. The number to compare with the result above is the `mean_score` line it prints.
 
 ## What it builds on
 

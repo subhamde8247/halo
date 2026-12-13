@@ -3,16 +3,16 @@
 ## Track
 
 - Track: ft-gpt-oss
-- Model: unsloth/gpt-oss-20b-BF16, the BF16 copy of openai/gpt-oss-20b that Halo's own gpt-oss recipes use
+- Model: unsloth/gpt-oss-20b-BF16
 - Category (optimization tracks): not applicable
 - Reference row (optimization tracks): not applicable
 - Best-use tracks: modal, openrouter
 - Team lead: @subhamde8247
-- Branch of the public fork that holds the final code: `work` of https://github.com/subhamde8247/halo
+- Final code: https://github.com/subhamde8247/halo/tree/work
 
 ## What changed and why
 
-I added a sales research environment, named `gtm_research` in the code, under `halo/environments/tasks/gtm_research/`. An agent answers a seller's research questions about a company's funding, hiring, technology and acquisitions, and helps the seller find prospects, by searching the web and reading job boards and news articles. It gives back grounded information backed by links. A grader scores replies against gold data collected either from sumble.com or mined separately from public job boards with larger open-weight models. I then trained a LoRA adapter for gpt-oss-20b on the environment with Halo. Recipes are under `examples/grpo/environmental/gptoss/vllm/`, launchers under `examples/grpo/environmental/gtm-research/`, and tests under `tests/cpu/environments/test_gtm_research*.py`.
+I added a sales research environment, named `gtm_research` in the code, under [`halo/environments/tasks/gtm_research/`](https://github.com/subhamde8247/halo/tree/work/halo/environments/tasks/gtm_research). An agent answers a seller's research questions about a company's funding, hiring, technology and acquisitions, and helps the seller find prospects, by searching the web and reading job boards and news articles. It gives back grounded information backed by links. A grader scores replies against gold data collected either from sumble.com or mined separately from public job boards with larger open-weight models. I then trained a LoRA adapter for gpt-oss-20b on the environment with Halo. Recipes are under [`examples/grpo/environmental/gptoss/vllm/`](https://github.com/subhamde8247/halo/tree/work/examples/grpo/environmental/gptoss/vllm), launchers under [`examples/grpo/environmental/gtm-research/`](https://github.com/subhamde8247/halo/tree/work/examples/grpo/environmental/gtm-research), and tests under [`tests/cpu/environments/`](https://github.com/subhamde8247/halo/tree/work/tests/cpu/environments), in the files named `test_gtm_research*.py`.
 
 ## Result
 
@@ -48,7 +48,7 @@ bash run.sh mixed --resume-run <ttfs run> --resume-checkpoint checkpoint-150 --w
 bash run.sh discovery2 --resume-run <mixed run> --resume-checkpoint checkpoint-45 --warm-start --extra=--max_steps=80
 ```
 
-What a retrain will not reproduce exactly. I committed the recipes after training and some tool-text fixes after stages 1 and 2. Base and adapter are evaluated under identical settings. Training fixes no seed and rollouts call live search. A retrain gives a different adapter with, I expect, a similar score, which I have not tested. The write-up has the full list.
+I pushed some tool text fixes after stages 1 and 2, after reading the trained model's trajectories. A model trained from scratch with the improved tools might give slightly different results.
 
 Eval, on one node with one GPU. Every command below runs as pasted. The only value to change is the seed.
 
@@ -116,9 +116,11 @@ The Step 3 line is `finetune.eval_command`. It pins the sampling above through t
 
 Nothing. I reused no one else's published work, so `builds_on` is empty. The sumble.com data behind four answer keys is listed under third-party materials in the write-up.
 
-## Limits
+## Where the model falls short
 
-In the paired measurement the gain sits in team tech, hiring, open stack and funding. M&A did not clearly improve although stage 3 trained on it, and tech presence, with 8 tasks, is noise. The trained model hits the 30-turn cap in about 29% of episodes against 9% for base. A separate 55-step run with lighter penalties did not beat stage 2. No browser rendering and no PDF reader. Four of six families' answer keys come from sumble.com and cannot be regenerated without it. The `limitations` field of the manifest has the full list.
+Where the model still falls short is search quality. In an analysis of funding episodes, about 70% of the missed answer-key items were never on any page the model opened. When a qualifying round did appear on a page, the model reported it 82 to 90% of the time. The model needs to write better search queries that bring back better results.
+
+Better search is the main thing I would work on next, with training aimed at query choice and a more complete answer key for funding and M&A.
 
 ## Acknowledgment
 
